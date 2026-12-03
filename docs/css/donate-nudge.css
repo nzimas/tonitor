@@ -1,0 +1,16 @@
+/* The donation reminder (js/donate-nudge.js). Colours come from each site's own variables. */
+dialog.nudge {
+  max-width: 440px; width: calc(100% - 40px); padding: 28px 28px 24px; text-align: center;
+  color: var(--fg, var(--ink, #eee));
+  background: var(--plate2, var(--bg2, var(--panel, var(--bg, #141414))));
+  border: 2px solid var(--line, #333); border-radius: 10px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .6);
+  font: inherit; line-height: 1.5;
+}
+dialog.nudge::backdrop { background: rgba(0, 0, 0, .65); }
+dialog.nudge h2 { margin: 0 0 12px; font-size: 1.5em; }
+dialog.nudge p { margin: 0 0 12px; }
+dialog.nudge .nudge-mug { font-size: 44px; line-height: 1; margin: 0 0 10px; }
+dialog.nudge .nudge-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 22px; }
+dialog.nudge .nudge-row button { min-width: 140px; }
+dialog.nudge .nudge-row button:disabled { opacity: .7; cursor: default; }
