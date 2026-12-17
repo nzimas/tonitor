@@ -224,7 +224,7 @@ def fragments():
         '\n<script type="module" src="js/backup.js"></script>'))
     (DOCS / "projects.html").write_text(page(
         "Other projects by Nuno Zimas", "Other projects", (src / "projects.html").read_text(),
-        "Firmware and instruments by Nuno Zimas for the M-VAVE FM-1, SMK-37 Pro and SMC-PAD Pocket, the Sonicake "
+        "Firmware and instruments by Nuno Zimas for the M-VAVE FM-1, SMK-37 Pro, SMC-PAD Pocket and SMC-Mixer, the Sonicake "
         "Pocket Master, the Novation Circuit Rhythm, the Elektron Model:Cycles and Digitone II, the TrimUI Brick, the "
         "Ableton Move and macOS."))
     (DOCS / "apps.html").write_text(page(
