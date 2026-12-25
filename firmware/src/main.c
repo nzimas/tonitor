@@ -751,6 +751,7 @@ static void fm1_main(void)
         setup_poll();                                /* (GLOBAL SETUP left: its changes written) */
         midi_poll();                                 /* (the tracks' CCs sent as they change) */
         ui_leds();
+        lights_tick();                               /* (the KEY LIGHTS) */
         lcd_idle = seq_tick;                         /* (the sequencers' notes kept on time while the screen is sent) */
         ui_draw();
         lcd_idle = 0;

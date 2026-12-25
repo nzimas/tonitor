@@ -15,6 +15,8 @@
  *                                                                the FM-1 leaves the USB a moment and comes back
  *   SETTINGS  SCREEN READER                                      ON / OFF: the screen's words spoken (voice.c)
  *             SPEECH RATE                                        1 (slowest) .. 5 (fastest), 2 at first
+ *             KEY LIGHTS                                         OFF / LO / HI: every key faintly lit, to find
+ *                                                                the keyboard in the dark (issue 22; lights_tick)
  * (SHIFT + the 8th black key, the 4th from the right: the SCREEN READER on or off from anywhere, without sight.)
  *
  * And what the settings do in the main loop: MIDI in routed by channel to the tracks (midi_take), its CCs set the
@@ -23,7 +25,8 @@
 #define SET_NUM (PRE_NUM + 2u)                   /* (the record's number: after the presets' two) */
 #define SET_FORMAT 1u
 #define SET_LEN (32u + sizeof(midi_cfg_t))
-enum { SK_ONOFF, SK_CHAN, SK_USBA, SK_RATE };   /* (a value: ON / OFF; OFF, 1 .. 16; STEREO / TRACKS; 1 .. 5) */
+enum { SK_ONOFF, SK_CHAN, SK_USBA, SK_RATE, SK_LITE };   /* (a value: ON / OFF; OFF, 1 .. 16; STEREO / TRACKS; 1 .. 5;
+                                                          * OFF / LO / HI) */
 typedef struct { const char *name; uint8_t off, kind; } set_row_t;
 #define SR(n, f, k) {n, (uint8_t)__builtin_offsetof(midi_cfg_t, f), k}
 static const set_row_t SET_IN[] = {SR("TRACK 1", in_ch[0], SK_CHAN), SR("TRACK 2", in_ch[1], SK_CHAN),
@@ -37,7 +40,8 @@ static const set_row_t SET_RCV[] = {SR("NOTES", rcv_note, SK_ONOFF), SR("CC", rc
 static const set_row_t SET_SND[] = {SR("NOTES", send_note, SK_ONOFF), SR("CC", send_cc, SK_ONOFF)};
 static const set_row_t SET_PORT[] = {SR("USB IN", usb_in, SK_ONOFF), SR("TRS IN", trs_in, SK_ONOFF)};
 static const set_row_t SET_AUD[] = {SR("USB", usb_aud, SK_USBA)};
-static const set_row_t SET_GEN[] = {SR("SCREEN READER", reader, SK_ONOFF), SR("SPEECH RATE", rate, SK_RATE)};
+static const set_row_t SET_GEN[] = {SR("SCREEN READER", reader, SK_ONOFF), SR("SPEECH RATE", rate, SK_RATE),
+                                    SR("KEY LIGHTS", lights, SK_LITE)};
 typedef struct { const char *name; const set_row_t *rows; uint8_t n; } set_part_t;
 #define SET_NPART 7u             /* (all of them: MIDI's five, then AUDIO's one, SETTINGS' one) */
 static const set_part_t SET_PART[SET_NPART] = {
@@ -48,7 +52,7 @@ static const set_part_t SET_PART[SET_NPART] = {
 static const struct { const char *name; uint8_t p0, np; } SET_SECTION[3] = {{"MIDI", 0, 5}, {"AUDIO", 5, 1},
                                                                             {"SETTINGS", 6, 1}};
 #define C_SET RGB(150, 200, 255)
-static int32_t set_hi(const set_row_t *r) { return r->kind == SK_CHAN ? 16 : r->kind == SK_RATE ? 4 : 1; }
+static int32_t set_hi(const set_row_t *r) { return r->kind == SK_CHAN ? 16 : r->kind == SK_RATE ? 4 : r->kind == SK_LITE ? 2 : 1; }
 
 static struct {
     uint8_t lvl;                 /* 0 the sections, 1 a section's parts, 2 a part's rows */
@@ -91,7 +95,7 @@ static void setup_load(void)                     /* (the start, a restore: the s
         return;
     ses_flash_read(SES_LO + ses.sect[at] * SES_SECT, &h, sizeof h);
     if (h.format != SET_FORMAT || (h.len != SET_LEN && h.len != 32u + MIDI_CFG_OLD && h.len != 32u + MIDI_CFG_AUD &&
-                                 h.len != 32u + MIDI_CFG_RDR))
+                                 h.len != 32u + MIDI_CFG_RDR && h.len != 32u + MIDI_CFG_RTE))
         return;
     c = D;                                       /* (a record from before USB AUDIO or SETTINGS: those at their default) */
     ses_flash_read(SES_LO + ses.sect[at] * SES_SECT + 32u, &c, h.len - 32u);
@@ -116,6 +120,8 @@ static void set_text(const set_row_t *r, int32_t v, char *b)
         str_cpy(b, v ? "ON" : "OFF", 4);
     else if (r->kind == SK_RATE)
         fmt_int(b, v + 1);
+    else if (r->kind == SK_LITE)
+        str_cpy(b, !v ? "OFF" : v == 1 ? "LO" : "HI", 4);
     else if (!v)
         str_cpy(b, "OFF", 4);
     else
@@ -201,6 +207,25 @@ static void setup_poll(void)
         if (set.dirty)
             setup_write();
     }
+}
+/* each pass, after the LEDs: the KEY LIGHTS (issue 22) -- all 27 keys, SHIFT too, on the panel's backlight layer
+ * (fm1_input.h: the shortest pulse; a key that glows or is lit keeps that). Both levels are below the glow, so the
+ * root (1/24 of a lit key) stays brighter than the keys around it: LO a quarter of the glow, HI half. The
+ * buttons are left as they are. While the value is being set, the keys already show it */
+static void lights_tick(void)
+{
+    static const uint16_t NS[3] = {0, 1000, 2000};
+    static uint8_t was;                          /* (OFF, as the panel starts) */
+    uint32_t p, r, v = ui.set_page && set.lvl == 2u && set.edit && set.row &&
+                       SET_PART[set.part].rows[set.row - 1u].kind == SK_LITE ? (uint32_t)set.val : mcfg.lights;
+    if (v == was || v > 2u)
+        return;
+    was = (uint8_t)v;
+    for (p = 0; p < FM1_NCOL; p++)
+        for (r = 1; r < 5u; r++)
+            if (FM1_KEYMAP[r][p] >= 14)
+                fm1_led_bg[p] |= (uint8_t)(1u << r);
+    fm1_led_bg_ns = NS[v];
 }
 /* each pass, after the screen: the SCREEN READER on (the whole screen drawn again, for it to read), off, or what
  * changed spoken (voice.c) */

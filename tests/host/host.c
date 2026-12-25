@@ -140,7 +140,8 @@ static const int8_t FM1_KEYMAP[6][FM1_NCOL] = {
 static struct { uint32_t notes, buttons; } fm1_in;
 static uint32_t host_press;
 static int32_t host_enc[7];
-static uint8_t fm1_led_dim[FM1_NCOL];
+static uint8_t fm1_led_dim[FM1_NCOL], fm1_led_bg[FM1_NCOL];
+static volatile uint16_t fm1_led_bg_ns;
 static uint32_t fm1_input_edges(uint32_t *rel)
 {
     uint32_t p = host_press;
@@ -6092,6 +6093,135 @@ static int cmd_cpu(const char *dir)
     printf("cpu: %s\n", fail ? "FAILED" : "ok");
     return fail ? 1 : 0;
 }
+/* build 76: the KEY LIGHTS (GLOBAL SETUP > SETTINGS): off, no backlight; set with the panel's own controls, all the
+ * keys and no button on the backlight, shown while being set, cancelled with SHIFT + SAVE; the root's glow and the
+ * held keys as without it; kept across a restart; out of range, or a record from before it: OFF */
+static int key_backlit(uint32_t id)
+{
+    uint32_t p, r;
+    for (p = 0; p < FM1_NCOL; p++)
+        for (r = 1; r < 5u; r++)
+            if (FM1_KEYMAP[r][p] == (int8_t)id)
+                return fm1_led_bg_ns && ((fm1_led_bg[p] >> r) & 1u);
+    return 0;
+}
+static void lights_record(const midi_cfg_t *c, uint32_t len)   /* a settings record of len bytes, then a restart */
+{
+    ses_head_t *h = (ses_head_t *)ses_chunk;
+    memset(ses_chunk, 0, 32u + sizeof *c);
+    memcpy(ses_chunk + 32u, c, len);
+    h->magic = SES_MAGIC;
+    h->num = (uint16_t)SET_NUM;
+    h->format = SET_FORMAT;
+    h->len = 32u + len;
+    h->seq = ++ses.seq;
+    h->body_crc = ses_crc(ses_chunk + 32u, len, 0);
+    h->head_crc = ses_crc(ses_chunk, 30u, 0);
+    ses_write_chunk(SET_NUM, 32u + len);
+    ses_scan(1);
+    setup_load();
+}
+static int cmd_lights(const char *dir)
+{
+    uint32_t fail = 0, k, lo, hi;
+    uint8_t dim0[FM1_NCOL], led0[64];
+    char path[256];
+    midi_cfg_t c;
+    memset(host_flash, 0xFF, sizeof host_flash);
+    layers_init();
+    ui_init();
+    sounds_init();
+    ses_scan(1);
+    setup_load();
+    press_key(4, 1);                                  /* (a key held: lit, all the way through) */
+    ui_leds();
+    lights_tick();
+    if (mcfg.lights || fm1_led_bg_ns)
+        printf("FAIL lights: on by default\n"), fail++;
+    memcpy(dim0, fm1_led_dim, sizeof dim0);
+    memcpy(led0, host_led, sizeof led0);
+    setup_btn();
+    setup_poll();
+    host_enc[PANEL_ENC[EN_PRESET]] = 2;               /* SETTINGS */
+    ui_input();
+    press_btn(B_SAVE);
+    host_enc[PANEL_ENC[EN_PRESET]] = 2;               /* SCREEN READER -> KEY LIGHTS */
+    ui_input();
+    if (set.lvl != 2u || strcmp(SET_PART[set.part].rows[set.row - 1u].name, "KEY LIGHTS"))
+        printf("FAIL lights: no KEY LIGHTS row in SETTINGS\n"), fail++;
+    ui.force = 1;
+    ui_draw();
+    snprintf(path, sizeof path, "%s/screen-84-setup-lights.ppm", dir);
+    ppm(path);
+    press_btn(B_SAVE);
+    host_enc[PANEL_ENC[EN_PRESET]] = 1;               /* LO, being set: shown at once */
+    ui_input();
+    ui_draw();
+    for (k = 0; k < 3u; k++) {                        /* (no value wider than OFF: it would run into the name) */
+        char v[12];
+        set_text(&SET_GEN[2], (int32_t)k, v);
+        if (text_w(&FONT_S, v) > text_w(&FONT_S, "OFF"))
+            printf("FAIL lights: %s runs into the name\n", v), fail++;
+    }
+    snprintf(path, sizeof path, "%s/screen-85-setup-lights-lo.ppm", dir);
+    ppm(path);
+    lights_tick();
+    lo = fm1_led_bg_ns;
+    if (!lo || mcfg.lights)
+        printf("FAIL lights: LO is not shown while it is being set\n"), fail++;
+    press_phys(KEY_SHIFT, 1);                         /* cancelled: off again */
+    press_btn(B_SAVE);
+    press_phys(KEY_SHIFT, 0);
+    lights_tick();
+    if (fm1_led_bg_ns || mcfg.lights || !ui.set_page)
+        printf("FAIL lights: cancelled, yet on\n"), fail++;
+    press_btn(B_SAVE);
+    host_enc[PANEL_ENC[EN_PRESET]] = 9;               /* (past the last: HI) */
+    ui_input();
+    press_btn(B_SAVE);
+    lights_tick();
+    ui_draw();
+    snprintf(path, sizeof path, "%s/screen-86-setup-lights-hi.ppm", dir);
+    ppm(path);
+    hi = fm1_led_bg_ns;
+    if (mcfg.lights != 2u || hi <= lo || hi >= 4000u)   /* (4000: FM1_GLOW_NS, the root's) */
+        printf("FAIL lights: HI not set, or not between LO and the glow (%u, %u, %u)\n", mcfg.lights, lo, hi), fail++;
+    for (k = 0; k < 14u; k++)
+        if (key_backlit(k))
+            printf("FAIL lights: button %u is backlit\n", k), fail++;
+    for (; k < 14u + NKEY; k++)
+        if (!key_backlit(k))
+            printf("FAIL lights: key %u is not backlit\n", k - 14u), fail++;
+    press_phys(KEY_SHIFT, 1);
+    press_btn(B_SAVE);
+    press_btn(B_SAVE);
+    press_phys(KEY_SHIFT, 0);
+    setup_poll();
+    ui_leds();
+    if (ui.set_page || memcmp(dim0, fm1_led_dim, sizeof dim0) || memcmp(led0, host_led, sizeof led0))
+        printf("FAIL lights: the root's glow or the lit keys are not as without them\n"), fail++;
+    press_key(4, 0);
+    mcfg.lights = 0;
+    ses_scan(1);
+    setup_load();
+    if (mcfg.lights != 2u)
+        printf("FAIL lights: the setting is not kept\n"), fail++;
+    c = mcfg;
+    c.lights = 3;
+    c.rate = 3;
+    lights_record(&c, sizeof c);
+    if (mcfg.lights || mcfg.rate != 3u)
+        printf("FAIL lights: a value out of range is not OFF (%u)\n", mcfg.lights), fail++;
+    mcfg.lights = 2;
+    lights_record(&c, MIDI_CFG_RTE);                  /* build 75's record */
+    if (mcfg.lights || mcfg.rate != 3u)
+        printf("FAIL lights: build 75's settings do not load with them OFF (%u, rate %u)\n", mcfg.lights, mcfg.rate), fail++;
+    lights_tick();
+    if (fm1_led_bg_ns)
+        printf("FAIL lights: OFF, yet lit\n"), fail++;
+    printf("lights: %s\n", fail ? "FAILED" : "ok");
+    return fail ? 1 : 0;
+}
 static int cmd_setup(void)
 {
     uint32_t fail = 0, k, found;
@@ -8014,6 +8144,8 @@ int main(int argc, char **argv)
         return cmd_bkserve();
     if (argc >= 2 && !strcmp(argv[1], "backup"))
         return cmd_backup();
+    if (argc >= 3 && !strcmp(argv[1], "lights"))
+        return cmd_lights(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "glow"))
         return cmd_glow();
     if (argc >= 3 && !strcmp(argv[1], "snaps"))

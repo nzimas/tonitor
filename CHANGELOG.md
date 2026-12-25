@@ -1,5 +1,14 @@
 # Changelog
 
+## Build 76
+
+Added
+- Key lights, for playing in low light (issue 22): GLOBAL SETUP > SETTINGS > KEY LIGHTS, OFF (at the start), LO
+  or HI. All 27 keys are faintly lit, so the keyboard can be found in the dark; the root's keys and the black
+  keys that glow are brighter than that, and held notes, latched notes and loops (PLAY held) are fully lit, as
+  before. The keys show each level while you choose it. Kept with GLOBAL SETUP; settings saved by an earlier build
+  load with it OFF.
+
 ## Build 75
 
 Changed

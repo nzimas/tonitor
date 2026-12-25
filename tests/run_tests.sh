@@ -43,6 +43,7 @@ build/host cpu build/screens
 build/host playalong
 build/host delay build/screens
 build/host glow
+build/host lights build/screens
 build/host snaps build/screens
 build/host samefam
 build/host chords build/screens

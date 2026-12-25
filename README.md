@@ -363,8 +363,12 @@ or goes back a level. A track button leaves; changes are kept.
 channel. Changed, the FM-1 leaves the USB for a moment and comes back as the new device; the sound on the
 headphones goes on.
 
-**SETTINGS** has two: **SCREEN READER** (ON / OFF, OFF at the start) and **SPEECH RATE** (1 to 5, 2 at the start)
-([Screen reader](#screen-reader)).
+**SETTINGS** has three: **SCREEN READER** (ON / OFF, OFF at the start) and **SPEECH RATE** (1 to 5, 2 at the start)
+([Screen reader](#screen-reader)), and **KEY LIGHTS** (OFF, LO or HI, OFF at the start).
+
+**KEY LIGHTS** is for playing in low light: every key is faintly lit, so you can find the keyboard and see how far
+one key is from the next. What the lights already show stands out from it: the root's keys glow brighter, and held
+notes, latched notes and the loops (with PLAY held) are fully lit. The keys show each level while you choose it.
 
 MIDI's parts:
 

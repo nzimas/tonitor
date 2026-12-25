@@ -38,7 +38,7 @@
  * every frame (~910 Hz, no flicker) at the start of the column's next tick, riding on the 595 shift of
  * the next column (its outputs change only at the latch, so the pulse stays on column p and the key
  * read before it is unchanged). fm1_led_dim[col]: the glow (landmarks, notes under tiles), FM1_GLOW_NS
- * (~1/24 of a lit LED); fm1_led_bg[col]: the backlight (menu LIGHTS), fm1_led_bg_ns, shorter. TIMER4
+ * (~1/24 of a lit LED); fm1_led_bg[col]: the backlight (KEY LIGHTS), fm1_led_bg_ns, shorter. TIMER4
  * times the pulses bit by bit; only a pulse longer than the whole shift waits for the rest. An LED in
  * several layers takes the brightest. fm1_led_key/btn helpers address them by id.
  */
@@ -102,7 +102,7 @@ static uint8_t fm1_led[FM1_NCOL];
 #define FM1__NS_T(ns) (((uint32_t)(ns) * FM1_TICKS_PER_US + 500u) / 1000u)   /* ns -> TIMER4 ticks */
 static uint8_t fm1_led_dim[FM1_NCOL];   /* same layout as fm1_led: the glow */
 static uint8_t fm1_led_bg[FM1_NCOL];    /* same layout: the backlight (labels readable in the dark) */
-static volatile uint16_t fm1_led_bg_ns; /* the backlight pulse a frame (ns), 0 = off (menu LIGHTS) */
+static volatile uint16_t fm1_led_bg_ns; /* the backlight pulse a frame (ns), 0 = off (KEY LIGHTS) */
 
 static void fm1__led_lines(uint32_t rowmask)
 {

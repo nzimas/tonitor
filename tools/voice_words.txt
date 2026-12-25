@@ -221,6 +221,7 @@ harmonic	HH AA0 R M AA1 N IH0 K
 harmony	HH AA1 R M AH0 N IY0
 harp	HH AA1 R P
 haze	HH EY1 Z
+hi	HH AY1
 hirajoshi	HH IH2 R AH0 JH OW1 SH IY0
 hiss	HH IH1 S
 hive	HH AY1 V
@@ -246,7 +247,9 @@ last	L AE1 S T
 lead	L IY1 D
 length	L EH1 NG K TH
 level	L EH1 V AH0 L
+lights	L AY1 T S
 litany	L IH1 T AH0 N IY0
+lo	L OW1
 loaded	L OW1 D IH0 D
 loader	L OW1 D ER0
 loading	L OW1 D IH0 NG
