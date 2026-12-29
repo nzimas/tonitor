@@ -175,7 +175,7 @@ def page(title, current, body, desc, head=""):
       {links}
     </nav>
     <div class="menu-shade" hidden></div>
-    <form class="donate donate-side" action="https://www.paypal.com/cgi-bin/webscr" method="post" target="_top">
+    <form class="donate donate-side" action="https://www.paypal.com/cgi-bin/webscr" method="post" target="_blank" rel="noopener">
       <input type="hidden" name="cmd" value="_xclick">
       <input type="hidden" name="business" value="nzimas.lv@gmail.com">
       <input type="hidden" name="item_name" value="Support Tonitor">
@@ -190,7 +190,7 @@ def page(title, current, body, desc, head=""):
     </main>
     <footer>
       <p>Developed by <a href="https://nunozimas.com">Nuno Zimas</a>.</p>
-      <form class="donate donate-foot" action="https://www.paypal.com/cgi-bin/webscr" method="post" target="_top">
+      <form class="donate donate-foot" action="https://www.paypal.com/cgi-bin/webscr" method="post" target="_blank" rel="noopener">
         <input type="hidden" name="cmd" value="_xclick">
         <input type="hidden" name="business" value="nzimas.lv@gmail.com">
         <input type="hidden" name="item_name" value="Support Tonitor">
