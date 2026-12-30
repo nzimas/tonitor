@@ -465,7 +465,7 @@
 <ul>
 <li><b>CPU</b> and a percentage: the audio load now, the time the FM-1 takes to make each piece of sound against the time it has. Green below 60 %, yellow below 85 %, red above.</li>
 <li>The bar: the load, with a white mark at the highest load of the last 2 seconds (<b>PEAK</b>) and a red mark at 85 %. Above it, the FM-1 lets the quietest tails go, and then notes, to keep the sound going without gaps.</li>
-<li><b>HEAVIEST</b>: the four processes using the most, the heaviest first, each as a share of one core's time: a track's engine (<b>T3 CALIGULA</b>: its voices together), a track's effects (<b>T1 EFFECTS</b>: its envelope, filter, granulator, crush, distortion and sends) or the master <b>DELAY REVERB</b>. The voices are spread over the FM-1's two cores, so the shares can add up to more than the load.</li>
+<li><b>HEAVIEST</b>: the four processes using the most, the heaviest first, each as a share of one core's time: a track's engine (<b>T3 CALIGULA</b>: its voices together), a track's effects (<b>T1 EFFECTS</b>: its envelope, filter, granulator, crush, distortion and sends) or the master <b>DELAY REVERB</b>. The voices and the tracks' effects are spread over the FM-1's two cores, so the shares can add up to more than the load.</li>
 </ul>
 <p>When the load nears the red mark, the top of the list shows what to change: fewer notes on that track, a lighter engine, or less of its effects.</p>
 <h3 id="modulation">Modulation</h3>
@@ -746,7 +746,7 @@
 </ol>
 <p>The voice taken is faded out over about 9 ms. CALIGULA and RUSSOLO take no voices from the pool: each is one organism per track, which costs the same however many notes it plays.</p>
 <h3 id="processing-time">Processing time</h3>
-<p>Each note costs a share of the audio block, here called points: 100 points is one block's full time on one of the chip's two cores. The chart shows each engine's cost per note, from its lightest family to its heaviest, measured on the FM-1 with Tonitor build 71. CALIGULA and RUSSOLO are charged per track.</p>
+<p>Each note costs a share of the audio block, here called points: 100 points is one block's full time on one of the chip's two cores. The chart shows each engine's cost per note, from its lightest family to its heaviest, measured on the FM-1 with Tonitor build 71. CALIGULA and RUSSOLO are charged per track. Build 77 takes less processing, so the figures here are on the high side for it, DRUID's most of all.</p>
 <img src="assets/engine-load.svg" alt="Cost per note by engine: RUSSOLO 2–3 points per track, FM 1–6, OBRADOR 7–13, ANIMA 8–13, BAYAREA 9–11, DRUID 9–16 (HARP and DRONE 26–28), HIVE 15–21, CALIGULA 18–23 per track" width="760">
 <table>
 <tr><th>Engine</th><th>Points per note</th><th>Lighter families</th><th>Heavier families</th><th>Notes held on one track before notes are shed</th></tr>
@@ -769,7 +769,7 @@
 <tr><td>six tracks, two notes each on the same six engines</td><td>about 135</td><td>overloaded: six notes shed</td></tr>
 <tr><td>ANIMA FOG, 12 notes</td><td>about 150</td><td>overloaded: three notes shed</td></tr>
 </table>
-<p>The load here is the share of each block's time the audio takes on the first core, with the second core taking part of the voices. The rest of the time goes to the keys, the screen and USB.</p>
+<p>The load here is the share of each block's time the audio takes on the first core, with the second core taking part of the voices and of the tracks' effects. The rest of the time goes to the keys, the screen and USB.</p>
 <h3 id="when-the-load-is-too-high">When the load is too high</h3>
 <p>Before each block, Tonitor estimates its cost. If it will not fit, released notes still fading are let go first, the quietest first, then a CALIGULA's ring-out with no key held, each over about 6 ms. A held note is never let go at this stage.</p>
 <p>If the audio is late anyway, two half-buffers in a row above 85 %, the same order applies, and then the oldest held note that has sounded for at least 1.5 s is faded out. A latched note and a note just played are never let go. Until enough notes have gone, the output can crackle.</p>
