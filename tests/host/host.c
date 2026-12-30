@@ -2242,7 +2242,8 @@ static int cmd_paths(const char *dir)
     for (i = 0; i < 6u; i++) {
         press_btn(B_HOME);
         run_blocks(20, 0);
-        if (fm_buf[0][fm_pub[0]].path != PATH_AMBIENT || FF_W[PATH_AMBIENT][fm_buf[0][fm_pub[0]].family] == 0)
+        if (fm_buf[0][fm_pub[0]].path != PATH_AMBIENT ||
+            fm_buf[0][fm_pub[0]].family >= FF_N || FF_W6[PATH_AMBIENT][fm_buf[0][fm_pub[0]].family] == 0)
             printf("FAIL paths: HOME does not draw on the path\n"), fail++, i = 6u;
     }
     hold_phys(KEY_AMB, 700);                     /* held: EXPERIMENTAL */
@@ -3503,7 +3504,7 @@ static int cmd_anref(void)
                         an_cache_now = ++clk;
                     if (!an_render(&v, &d, out, CTL))
                         memset(out, 0, sizeof out);
-                    an_cache_fill();
+                    an_cache_commit(v.cache_hits, v.cache_wish);
                     an_cache_now = 0;
                     for (i = 0; i < CTL; i++)
                         hk = (hk ^ (uint32_t)out[i]) * 16777619u;

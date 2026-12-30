@@ -129,9 +129,9 @@ AINL int32_t ob_osc(uint32_t p, int32_t dt, uint32_t inv, uint32_t w, uint32_t p
     }
     return w == (OB_SAW | OB_PLS) ? v >> 1 : v;
 }
-/* the filter a sample on: low-pass, band-pass, high-pass at once; the band-pass integrator softly limited above
- * three quarters of full scale (the resonance stays bounded and warm) */
-AINL void ob_svf(svf_t *s, const svf_c *c, int32_t x, int32_t *lp, int32_t *bp, int32_t *hp)
+/* the filter a sample on: low-pass, band-pass, or SEM morph; the band-pass integrator softly limited above
+ * three quarters of full scale (the resonance stays bounded and warm); hp skipped when unused */
+AINL int32_t ob_svf(svf_t *s, const svf_c *c, int32_t x, uint8_t ftype, int32_t mor)
 {
     int32_t v3 = x - s->ic2;
     int32_t v1 = mulr16(c->a1, s->ic1) + mulr24(c->a2, v3);
@@ -139,9 +139,14 @@ AINL void ob_svf(svf_t *s, const svf_c *c, int32_t x, int32_t *lp, int32_t *bp, 
     int32_t n1 = 2 * v1 - s->ic1;
     s->ic1 = absi(n1) < 49152 ? n1 : tanh_q15(n1 >> 1) * 2;
     s->ic2 = 2 * v2 - s->ic2;
-    *lp = v2;
-    *bp = v1;
-    *hp = x - mulr24(c->k, v1) - v2;
+    if (ftype == OBF_BP)
+        return v1;
+    if (!mor)
+        return v2;
+    {
+        int32_t hp = x - mulr24(c->k, v1) - v2;
+        return v2 + mulq15(hp - v2, mor);
+    }
 }
 
 /* ------------------------------------------------------------ the voice --- */
@@ -257,17 +262,17 @@ static void ob_control(ob_voice_t *v, const ob_design_t *d)
     /* the pitches: OSC 1, OSC 2 (the interval, its detune, the sync sweep), each card */
     det = d->det + d->det * m3 / (MAC_MAX / 2);  /* (DETUNE: none .. three times; det < 2^12: 32 bits) */
     det = clampi(det, 0, Q16 / 20);
-    for (c = 0; c < v->ncard; c++) {
+    {
         int32_t p = v->note16 + mulq15(lfo, d->lfo_pitch);
         int32_t p2 = p + d->semi2 + mulq15(fenv, d->env2);
-        uint32_t i1 = pitch_inc(clampi(p, 0, 2047)), i2 = pitch_inc(clampi(p2, 0, 2047));
-        /* the fine offsets, Q16 of the frequency: the card's tune and drift (vintage); the second card's detune; OSC 2's */
-        int32_t fine = ob_cents((OB_CARD_TUNE[c] * d->vint) >> 15) + (int32_t)(((int64_t)v->drift[c] * d->vint) >> 21);
-        int32_t cd = c ? clampi(d->cdet + d->cdet * m3 / (MAC_MAX / 2), 0, Q16 / 20) : 0;
-        i1 = (uint32_t)((int64_t)i1 + (((int64_t)i1 * (fine + cd)) >> 16));
-        i2 = (uint32_t)((int64_t)i2 + (((int64_t)i2 * (fine + det - cd / 2)) >> 16));
-        v->inc[2u * c] = i1;
-        v->inc[2u * c + 1u] = i2;
+        uint32_t bi1 = pitch_inc(clampi(p, 0, 2047)), bi2 = pitch_inc(clampi(p2, 0, 2047));
+        for (c = 0; c < v->ncard; c++) {
+            /* the fine offsets, Q16 of the frequency: the card's tune and drift (vintage); the second card's detune; OSC 2's */
+            int32_t fine = ob_cents((OB_CARD_TUNE[c] * d->vint) >> 15) + (int32_t)(((int64_t)v->drift[c] * d->vint) >> 21);
+            int32_t cd = c ? clampi(d->cdet + d->cdet * m3 / (MAC_MAX / 2), 0, Q16 / 20) : 0;
+            v->inc[2u * c] = (uint32_t)((int64_t)bi1 + (((int64_t)bi1 * (fine + cd)) >> 16));
+            v->inc[2u * c + 1u] = (uint32_t)((int64_t)bi2 + (((int64_t)bi2 * (fine + det - cd / 2)) >> 16));
+        }
     }
     {   /* the pulse widths, the LFO on them */
         int32_t pm = mulq15(lfo, d->pwm);
@@ -298,7 +303,7 @@ static __typeof__(&ob_control) volatile ob_control_fp = ob_control;   /* (the RA
 static FAST int ob_render(ob_voice_t *v, const ob_design_t *d, int32_t *out, uint32_t n)
 {
     uint32_t i, c, nc;
-    int32_t pk = 0, a0, da, mor = v->morph;
+    int32_t a0, da, mor = v->morph;
     int32_t dt[4];
     uint32_t inv[4];
     int32_t l1 = d->lvl1, l2 = d->lvl2, nz = d->noise, xm = d->xmod, drv = d->drive;
@@ -317,44 +322,41 @@ static FAST int ob_render(ob_voice_t *v, const ob_design_t *d, int32_t *out, uin
     for (i = 0; i < n; i++) {
         int32_t y = 0;
         for (c = 0; c < nc; c++) {
-            uint32_t *ph = &v->ph[2u * c], i1 = v->inc[2u * c];
-            int32_t s1, s2, x, lp, bp, hp, z;
-            if (xm)                                /* OSC 2 -> OSC 1, linear (through zero no lower than a sixteenth) */
+            uint32_t *ph = &v->ph[2u * c];
+            uint32_t i1 = v->inc[2u * c], i2 = v->inc[2u * c + 1u], p1, p2;
+            int32_t s2, x, z;
+            if (xm)                            /* OSC 2 -> OSC 1, linear (through zero no lower than a sixteenth) */
                 i1 = (uint32_t)clampi((int32_t)i1 + (int32_t)(((int64_t)(int32_t)(i1 >> 1) * mulq15(v->xprev[c], xm)) >> 14),
                                       (int32_t)(i1 >> 4), 0x7FFFFFFF);
-            ph[0] += i1;
-            s1 = ob_osc(ph[0], dt[2u * c], inv[2u * c], d->w1, v->pw[0]);
-            if (d->sync && ph[0] < i1)             /* OSC 1 went round: OSC 2 starts again, as far into it (the
-                                                    * fraction of a sample since: ph / its step, by the step's inverse) */
-                ph[1] = (uint32_t)(((uint64_t)(uint32_t)(((uint64_t)ph[0] * inv[2u * c]) >> 32) * v->inc[2u * c + 1u]) >> 16);
+            p1 = ph[0] + i1;
+            ph[0] = p1;
+            x = mulq15(ob_osc(p1, dt[2u * c], inv[2u * c], d->w1, v->pw[0]), l1);
+            if (d->sync && p1 < i1)            /* OSC 1 went round: OSC 2 starts again, as far into it (the
+                                                * fraction of a sample since: ph / its step, by the step's inverse) */
+                p2 = (uint32_t)(((uint64_t)(uint32_t)(((uint64_t)p1 * inv[2u * c]) >> 32) * i2) >> 16);
             else
-                ph[1] += v->inc[2u * c + 1u];
-            s2 = ob_osc(ph[1], dt[2u * c + 1u], inv[2u * c + 1u], d->w2, v->pw[1]);
+                p2 = ph[1] + i2;
+            ph[1] = p2;
+            s2 = ob_osc(p2, dt[2u * c + 1u], inv[2u * c + 1u], d->w2, v->pw[1]);
             v->xprev[c] = s2;
-            x = mulq15(s1, l1) + mulq15(s2, l2);
+            x += mulq15(s2, l2);
             if (nz)
                 x += mulq15(rnd_bi(&v->r), nz);
             x = tanh_q15((int32_t)(((int64_t)x * drv) >> 13));   /* (the drive: tanh(x drive / 2)) */
-            ob_svf(&v->f[c][0], &v->c[c], x, &lp, &bp, &hp);
-            if (d->ftype == OBF_BP)
-                z = bp;
-            else
-                z = lp + mulq15(hp - lp, mor);     /* the SEM: low-pass .. notch (the two summed) .. high-pass */
+            z = ob_svf(&v->f[c][0], &v->c[c], x, d->ftype, mor);
             if (d->ftype == OBF_LP24)
                 z = svf_run(&v->f[c][1], &v->c2[c], z, 1);
             y += z;
         }
         if (nc > 1u)
-            y = (y * 3) >> 2;                      /* (two cards: -2.5 dB, not -6: they add apart) */
+            y = (y * 3) >> 2;                  /* (two cards: -2.5 dB, not -6: they add apart) */
         y = clampi(y, -98304, 98304);
         y = mulq15(y, a0 + ((da * (int32_t)(i + 1u)) >> 5));
         y = (int32_t)(((int64_t)y * d->out) >> 12);
         out[i] = y;
-        pk = absi(y) > pk ? absi(y) : pk;
     }
     if (!v->ast && !v->hold && !v->amp0 && !v->amp1)
         v->live = 0;                               /* (its envelope over) */
-    (void)pk;
     return 1;
 }
 static __typeof__(&ob_render) volatile ob_render_fp = ob_render;   /* (the flash's way into the RAM code) */

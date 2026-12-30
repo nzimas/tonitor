@@ -204,8 +204,8 @@ static void ba_control(ba_voice_t *v, const ba_design_t *d)
     static const int32_t LAG5 = 20743, LAG10 = 12918;
     int32_t want[9], k;
     /* 8.1: the LFO */
-    uint32_t sq = v->lfo_ph;
-    v->lfo_ph += (uint32_t)(((uint64_t)(uint32_t)d->lfo_hz * 3116558u) >> 16);   /* hz Q16 x 2^32 / 1378.125 */
+    uint32_t sq = v->lfo_ph, lfo_inc = (uint32_t)(((uint64_t)(uint32_t)d->lfo_hz * 3116558u) >> 16), r_inc = 2u * lfo_inc;
+    v->lfo_ph += lfo_inc;                        /* hz Q16 x 2^32 / 1378.125 */
     switch (d->lfo_shape & 3u) {
     case 0: {                                      /* triangle */
         uint32_t p = v->lfo_ph >> 17;              /* Q15 of a cycle */
@@ -222,7 +222,7 @@ static void ba_control(ba_voice_t *v, const ba_design_t *d)
         L = v->lfo_rand;
         break;
     }
-    if ((v->rph += 2u * (uint32_t)(((uint64_t)(uint32_t)d->lfo_hz * 3116558u) >> 16)) < 2u * (uint32_t)(((uint64_t)(uint32_t)d->lfo_hz * 3116558u) >> 16))
+    if ((v->rph += r_inc) < r_inc)
         v->lfo_rand = rnd_bi(&v->r);
     /* 8.3: the destinations (macros on four of them), clipped, smoothed */
     sh = ba_knob(d->shape, v->mac[0], Q15);
@@ -338,81 +338,108 @@ static FAST int ba_render(ba_voice_t *v, const ba_design_t *d, int32_t *out, uin
     dt = (int32_t)(((uint64_t)(uint32_t)v->f * 97391u) >> 24);   /* the carrier's step, Q16 of a cycle */
     dt = dt < 1 ? 1 : dt;
     inv = 0xFFFFFFFFu / (uint32_t)dt;                             /* 1 / dt, Q16 */
-    for (i = 0; i < n; i++) {
-        int32_t t = (int32_t)(i + 1u) * (Q15 / CTL);              /* across the block, Q15 */
-        int32_t m1 = v->pm1 + mulq15(v->m1 - v->pm1, t), m2 = v->pm2 + mulq15(v->m2 - v->pm2, t);
-        int32_t a1 = v->pamp1 + mulq15(v->amp1 - v->pamp1, t), a2 = v->pamp2 + mulq15(v->amp2 - v->pamp2, t);
-        int32_t fc, x, s, sine, tri, sq, saw, add, fold, u, y, g;
-        uint32_t p;
-        int32_t inc;
-        fc = v->f + mulq15(sin_ph(v->ph1), a1) + mulq15(sin_ph(v->ph2), a2);   /* Hz Q8, through zero */
-        v->ph1 += (uint32_t)(((uint64_t)(uint32_t)m1 * 97391u) >> 8);           /* hz8 x 2^32 / FS / 256 */
-        v->ph2 += (uint32_t)(((uint64_t)(uint32_t)m2 * 97391u) >> 8);
-        inc = (int32_t)(((int64_t)fc * 97391) >> 8);
-        v->ph += (uint32_t)inc;
-        p = v->ph;
-        sine = sin_ph(p) >> 1;
-        {
-            int32_t q = (int32_t)(p >> 17);                         /* Q15 of a cycle */
-            tri = (q < 16384 ? 4 * q - Q15 : 3 * Q15 - 4 * q) >> 1;
-        }
-        s = v->pxf + mulq15(v->xf - v->pxf, t);
-        if (s > Q15) {                                              /* the square and the saw, band-limited */
-            int32_t ph16 = (int32_t)(p >> 16), ev = v->pev + mulq15(v->ev - v->pev, t);
-            int32_t ph2 = (ph16 + 32768) & 0xFFFF;
-            sq = (ph16 < 32768 ? Q15 : -Q15) + ba_blep(ph16, dt, inv) - ba_blep(ph2, dt, inv);
-            saw = (ph16 >> 0) - Q15 - ba_blep(ph16, dt, inv);       /* 2p - 1 */
-            sq = mulq15(sq, 25736);                                  /* x pi / 4: the odd partials' sum */
-            saw = -mulq15(saw, 51472);                               /* x -pi / 2: every partial's */
-            add = sq + mulq15(saw - sq, ev);
-        } else
-            add = 0;
-        if (s <= Q15)
-            x = sine + mulq15(tri - sine, s);
-        else if (s <= 2 * Q15)
-            x = tri + mulq15(add - tri, s - Q15);
-        else
-            x = add;
-        /* 4.4: the folder, into +-0.5 */
-        fold = v->pfold + (int32_t)(((int64_t)(v->fold - v->pfold) * t) >> 15);
-        u = ((int32_t)(((int64_t)x * fold) >> 12) + 16384) & 0xFFFF;   /* mod 2 (Q15) */
-        x = (u < Q15 ? u : 2 * Q15 - u) - 16384;
-        /* 4.5: the smoothing filter, the noise */
-        y = (int32_t)(((int64_t)BW[0] * x + (int64_t)BW[1] * v->bx1 + (int64_t)BW[2] * v->bx2 - (int64_t)BW[3] * v->by1 -
-                       (int64_t)BW[4] * v->by2) >> 29);
-        v->bx2 = v->bx1, v->bx1 = x, v->by2 = v->by1, v->by1 = y;
-        v->pk += (rnd_bi(&v->r) - v->pk) >> 3;
-        x = y + (v->pk * 3 >> 9);                                    /* (~ -50 dB) */
-        /* 5: the gate, or the sustain */
-        {
-            int32_t a0 = v->rc0.a0 + mulq15(v->rc1.a0 - v->rc0.a0, t), b1 = v->rc0.b1 + mulq15(v->rc1.b1 - v->rc0.b1, t);
-            int32_t b2 = v->rc0.b2 + mulq15(v->rc1.b2 - v->rc0.b2, t);
-            if (d->asr)
-                x = ba_rlpf_tick(&v->sv1[1], &v->sv2[1], a0, b1, b2, ba_rlpf_tick(&v->sv1[0], &v->sv2[0], a0, b1, b2, x));
-            else
-                x = ba_rlpf_tick(&v->lv1, &v->lv2, a0, b1, b2, x);
-        }
-        g = g0 + mulq15(g1 - g0, t);
-        x = mulq15(x, g);
-        /* 6: the drive, tanh, a soft clip */
-        x = tanh_q15((int32_t)(((int64_t)x * drive) >> 12));
-        if (absi(x) > 16384)                                          /* (|v| - 0.25) / v */
-            x = x > 0 ? Q15 - (int32_t)(0x10000000u / (uint32_t)x) : -(Q15 - (int32_t)(0x10000000u / (uint32_t)(-x)));
-        /* 7.3: the resonator bank, beside */
-        {
-            int32_t bank = 0, k, mix = v->pmix + mulq15(v->mix - v->pmix, t);
-            for (k = 0; k < 3; k++) {
-                int32_t *r = v->rs[k];
-                int32_t vv = x + (int32_t)(((int64_t)BA_RES[k][0] * r[0] + (int64_t)BA_RES[k][1] * r[1]) >> 30);
-                bank += mulq15(vv - r[1], BA_RES[k][2]);
-                r[1] = r[0];
-                r[0] = vv;
+    {
+        int32_t dg = g1 - g0, vf = v->f, dout = d->out;
+        uint32_t ph = v->ph, ph1 = v->ph1, ph2 = v->ph2;
+        int32_t bx1 = v->bx1, bx2 = v->bx2, by1 = v->by1, by2 = v->by2, pk_n = v->pk;
+        rnd_t rng = v->r;
+        uint8_t asr = d->asr;
+        /* spring/mix has no macro or other control input: if design spring & LFO amt are 0, mix stays 0 forever */
+        int use_res = (d->spring | d->to[7] | v->pmix | v->mix) != 0;
+        for (i = 0; i < n; i++) {
+            int32_t j = (int32_t)(i + 1u);                        /* t = j * (Q15 / CTL) = j << 10 */
+            int32_t a1 = v->pamp1 + (int32_t)(((int64_t)(v->amp1 - v->pamp1) * j) >> 5);
+            int32_t a2 = v->pamp2 + (int32_t)(((int64_t)(v->amp2 - v->pamp2) * j) >> 5);
+            int32_t m1 = v->pm1 + (((v->m1 - v->pm1) * j) >> 5);
+            int32_t m2 = v->pm2 + (((v->m2 - v->pm2) * j) >> 5);
+            int32_t fc = vf, x, s, tri = 0, fold, u, y, g, ax;
+            if (a1)
+                fc += mulq15(sin_ph(ph1), a1);
+            if (a2)
+                fc += mulq15(sin_ph(ph2), a2);
+            ph += (uint32_t)(int32_t)(((int64_t)fc * 97391) >> 8);   /* Hz Q8, through zero */
+            ph1 += (uint32_t)(((uint64_t)(uint32_t)m1 * 97391u) >> 8);
+            ph2 += (uint32_t)(((uint64_t)(uint32_t)m2 * 97391u) >> 8);
+            s = v->pxf + (((v->xf - v->pxf) * j) >> 5);
+            if (s > 0 && s < 2 * Q15) {
+                int32_t q = (int32_t)(ph >> 17);                     /* Q15 of a cycle */
+                tri = (q < 16384 ? 4 * q - Q15 : 3 * Q15 - 4 * q) >> 1;
             }
-            x += mulq15(tanh_q15(bank), mulq15(mix, 11469));          /* (0.35) */
+            if (s < Q15) {
+                int32_t sine = sin_ph(ph) >> 1;
+                x = s ? sine + (((tri - sine) * s) >> 15) : sine;
+            } else if (s == Q15) {
+                x = tri;
+            } else {                                                 /* the square and the saw, band-limited */
+                int32_t ph16 = (int32_t)(ph >> 16);
+                int32_t ev = v->pev + (((v->ev - v->pev) * j) >> 5);
+                int32_t b1 = ba_blep(ph16, dt, inv), sq = 0, saw = 0, add;
+                if (ev != Q15) {
+                    sq = (ph16 < 32768 ? Q15 : -Q15) + b1 - ba_blep((ph16 + 32768) & 0xFFFF, dt, inv);
+                    sq = mulq15(sq, 25736);                          /* x pi / 4: the odd partials' sum */
+                }
+                if (ev)
+                    saw = -mulq15(ph16 - Q15 - b1, 51472);           /* x -pi / 2: every partial's */
+                add = ev == Q15 ? saw : ev ? sq + mulq15(saw - sq, ev) : sq;
+                x = s >= 2 * Q15 ? add : tri + mulq15(add - tri, s - Q15);
+            }
+            /* 4.4: the folder, into +-0.5 */
+            fold = v->pfold + (((v->fold - v->pfold) * j) >> 5);
+            u = ((int32_t)(((int64_t)x * fold) >> 12) + 16384) & 0xFFFF;   /* mod 2 (Q15) */
+            x = (u < Q15 ? u : 2 * Q15 - u) - 16384;
+            /* 4.5: the smoothing filter (BW[1] == 2*BW[0], BW[2] == BW[0]; |x|,|bx1|,|bx2| <= 16384), the noise */
+            y = (int32_t)(((int64_t)BW[0] * (x + 2 * bx1 + bx2) - (int64_t)BW[3] * by1 - (int64_t)BW[4] * by2) >> 29);
+            bx2 = bx1, bx1 = x, by2 = by1, by1 = y;
+            pk_n += (rnd_bi(&rng) - pk_n) >> 3;
+            x = y + (pk_n * 3 >> 9);                                /* (~ -50 dB) */
+            /* 5: the gate, or the sustain */
+            {
+                int32_t a0 = v->rc0.a0 + (int32_t)(((int64_t)(v->rc1.a0 - v->rc0.a0) * j) >> 5);
+                int32_t b1 = v->rc0.b1 + (int32_t)(((int64_t)(v->rc1.b1 - v->rc0.b1) * j) >> 5);
+                int32_t b2 = v->rc0.b2 + (int32_t)(((int64_t)(v->rc1.b2 - v->rc0.b2) * j) >> 5);
+                if (asr)
+                    x = ba_rlpf_tick(&v->sv1[1], &v->sv2[1], a0, b1, b2, ba_rlpf_tick(&v->sv1[0], &v->sv2[0], a0, b1, b2, x));
+                else
+                    x = ba_rlpf_tick(&v->lv1, &v->lv2, a0, b1, b2, x);
+            }
+            g = g0 + ((dg * j) >> 5);
+            x = mulq15(x, g);
+            /* 6: the drive, tanh, a soft clip */
+            x = tanh_q15((int32_t)(((int64_t)x * drive) >> 12));
+            ax = absi(x);
+            if (ax > 16384) {                                         /* (|v| - 0.25) / v */
+                int32_t sc = Q15 - (int32_t)(0x10000000u / (uint32_t)ax);
+                x = x > 0 ? sc : -sc;
+            }
+            /* 7.3: the resonator bank, beside */
+            if (use_res) {
+                int32_t bank = 0, k, mg = ((v->pmix + (((v->mix - v->pmix) * j) >> 5)) * 11469) >> 15;
+                for (k = 0; k < 3; k++) {
+                    int32_t *r = v->rs[k];
+                    int32_t vv = x + (int32_t)(((int64_t)BA_RES[k][0] * r[0] + (int64_t)BA_RES[k][1] * r[1]) >> 30);
+                    if (mg)
+                        bank += mulq15(vv - r[1], BA_RES[k][2]);
+                    r[1] = r[0];
+                    r[0] = vv;
+                }
+                if (mg)
+                    x += (tanh_q15(bank) * mg) >> 15;                 /* (0.35) */
+            }
+            x = (int32_t)(((int64_t)x * dout) >> 12);
+            out[i] = x;
+            ax = absi(x);
+            if (ax > pk)
+                pk = ax;
         }
-        x = (int32_t)(((int64_t)x * d->out) >> 12);
-        out[i] = x;
-        pk = absi(x) > pk ? absi(x) : pk;
+        v->ph = ph;
+        v->ph1 = ph1;
+        v->ph2 = ph2;
+        v->bx1 = bx1;
+        v->bx2 = bx2;
+        v->by1 = by1;
+        v->by2 = by2;
+        v->pk = pk_n;
+        v->r = rng;
     }
     if (!(d->asr ? v->stage_g : (v->stage_a || v->stage_c)) && !v->hold)
         v->quiet = pk < 8 ? v->quiet + 1 : 0;

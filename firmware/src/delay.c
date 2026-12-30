@@ -16,9 +16,11 @@ static struct {
 static volatile int32_t dl_t_want = 400 * 22 * 256, dl_fb, dl_damp = Q15, dl_mix;
 
 AINL int32_t dl_get(uint32_t i) { return gr_dec(dl_a[i]); }
-AINL void dl_put(uint32_t i, int32_t x)
+AINL uint8_t dl_put(uint32_t i, int32_t x)
 {
-    dl_a[i] = x > -4 && x < 4 ? 0u : gr_enc(x);   /* (silence as silence: the code's first step is 6, not 0) */
+    uint8_t enc = absi(x) < 4 ? 0u : gr_enc(x);   /* (silence as silence: the code's first step is 6, not 0) */
+    dl_a[i] = enc;
+    return (uint8_t)(enc & 0x7Fu);
 }
 
 /* TIME as ms: 20 x 100^(v / 100) */
@@ -40,33 +42,60 @@ static void dl_init(void)
     dl.t = dl_t_want;
 }
 
-/* a block: in (mono, CTL) into the line; the echoes added to l and r, half of them to rvin */
-static FAST void dl_block(const int32_t *in, int32_t *l, int32_t *r, int32_t *rvin)
+/* a block: in (mono, CTL) into the line; the echoes added to l and r, half of them to rvin.
+ * Returns bit 0: non-zero encoded magnitude written to dl_a; bit 1: non-zero send to rvin;
+ * bit 2: echo exceeds the silence threshold (8 before halving for the send). */
+static FAST uint32_t dl_block(const int32_t *in, int32_t *l, int32_t *r, int32_t *rvin)
 {
-    uint32_t i;
+    uint32_t i, flags = 0, i0 = 0, f = 0;
+    int32_t t = dl.t, tap = 0;
+    uint32_t w = dl.w;
     int32_t fb = dl_fb, damp = dl_damp, mix = dl_mix, tw = dl_t_want;
     for (i = 0; i + 1u < CTL; i += 2u) {
-        int32_t x = (in[i] + in[i + 1u]) >> 1, y, o0, wv;
-        uint32_t p, i0, f;
-        dl.t += (tw - dl.t) >> 11;                       /* (the glide) */
-        p = (dl.w << 8) + (DL_N << 8) - (uint32_t)dl.t;
-        i0 = (p >> 8) % DL_N;
-        f = p & 255u;
-        y = dl_get(i0);
-        y += ((dl_get(i0 + 1u >= DL_N ? 0u : i0 + 1u) - y) * (int32_t)f) >> 8;
-        dl.lp += mulq15(y - dl.lp, damp);
-        wv = clampi(x + mulq15(dl.lp, fb), -32767, 32767);
-        dl_put(dl.w, wv);
-        if (++dl.w >= DL_N)
-            dl.w = 0;
-        y = mulq15(dl.lp, mix);
+        int32_t x, y, o0, wv;
+        /* At a steady time, find the fraction once and reuse the second tap on the
+         * next step (at least two samples of delay, so this write can't change it). */
+        int32_t step = (tw - t) >> 11;
+        if (!i || step) {
+            uint32_t p;
+            t += step;
+            p = ((w + DL_N) << 8) - (uint32_t)t;
+            i0 = p >> 8;
+            f = p & 255u;
+            if (i0 >= DL_N)
+                i0 -= DL_N;
+            tap = dl_get(i0);
+        }
+        y = tap;
+        if (++i0 >= DL_N)
+            i0 = 0;
+        tap = dl_get(i0);
+        y += ((tap - y) * (int32_t)f) >> 8;
+        /* Decoded taps, interpolation and the one-pole stay within +/-32767.
+         * Even the largest difference times damp fits in 32 bits (65534 * Q15). */
+        dl.lp += ((y - dl.lp) * damp) >> 15;
+        x = (in[i] + in[i + 1u]) >> 1;
+        wv = x + ((dl.lp * fb) >> 15);                    /* gr_enc clamps the magnitude to 32767 */
+        if (dl_put(w, wv))
+            flags |= 1u;
+        if (++w >= DL_N)
+            w = 0;
+        y = (dl.lp * mix) >> 15;
         o0 = (dl.prev + y) >> 1;                         /* drawn out to the full rate: half-way, then the echo */
         dl.prev = y;
         l[i] += o0;
         r[i] += o0;
         l[i + 1u] += y;
         r[i + 1u] += y;
+        if ((o0 >> 1) | (y >> 1)) {
+            flags |= 2u;
+            if (absi(o0) > 8 || absi(y) > 8)
+                flags |= 4u;
+        }
         rvin[i] += o0 >> 1;
         rvin[i + 1u] += y >> 1;
     }
+    dl.t = t;
+    dl.w = w;
+    return flags;
 }

@@ -37,6 +37,20 @@ enum { PATH_OPEN, PATH_AMBIENT, PATH_EXP, PATH_N };
 /* EDIT's four macros on a sound: -MAC_MAX .. MAC_MAX each, 0 = the sound as it was drawn */
 #define MAC_MAX 64
 #define NMAC 4u
+static const uint8_t MAC_FEEL[MAC_MAX + 1] = {
+    0, 8, 11, 13, 16, 17, 19, 21, 22, 24, 25, 26, 27, 28, 29, 30, 32,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 40, 41, 42, 43, 43, 44, 45, 45,
+    46, 47, 48, 48, 49, 49, 50, 51, 51, 52, 53, 53, 54, 54, 55, 56, 56,
+    57, 57, 58, 58, 59, 59, 60, 60, 61, 61, 62, 62, 63, 64,
+};
+AINL int8_t mac_feel(int32_t m)
+{
+    uint32_t a = m < 0 ? 0u - (uint32_t)m : (uint32_t)m;
+    if (a > MAC_MAX)
+        a = MAC_MAX;
+    int32_t q = MAC_FEEL[a];
+    return (int8_t)(m < 0 ? -q : q);
+}
 
 AINL int32_t clampi(int32_t x, int32_t lo, int32_t hi) { return x < lo ? lo : x > hi ? hi : x; }
 AINL int32_t mulq15(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 15); }
@@ -63,21 +77,32 @@ AINL uint32_t exp2_q16(int32_t x)
 /* log2(x), x > 0 an integer; Q16 result */
 AINL int32_t log2_q16(uint32_t x)
 {
-    int32_t e = 0;
-    uint32_t f, k;
+    int32_t e = 31;
+    uint32_t k;
     if (!x)
         return -(32 << 16);
-    while (x >= (2u << 15)) {               /* bring x into 1 .. 2 as Q15 (32768 .. 65535) */
-        x >>= 1;
-        e++;
+    if (x < (1u << 16)) {                   /* normalize MSB to bit 31 via 5-step binary search */
+        x <<= 16;
+        e -= 16;
     }
-    while (x < (1u << 15)) {
+    if (x < 0x01000000u) {
+        x <<= 8;
+        e -= 8;
+    }
+    if (x < 0x10000000u) {
+        x <<= 4;
+        e -= 4;
+    }
+    if (x < 0x40000000u) {
+        x <<= 2;
+        e -= 2;
+    }
+    if ((int32_t)x >= 0) {
         x <<= 1;
-        e--;
+        e -= 1;
     }
-    f = (x - (1u << 15)) << 1;              /* the fraction, Q16 */
-    k = f >> 8;
-    return ((e + 15) << 16) + (int32_t)(LOG2_FRAC[k] + (((LOG2_FRAC[k + 1u] - LOG2_FRAC[k]) * (f & 0xFFu)) >> 8));
+    k = (x >> 23) & 0xFFu;
+    return (e << 16) + (int32_t)(LOG2_FRAC[k] + (((LOG2_FRAC[k + 1u] - LOG2_FRAC[k]) * ((x >> 16) & 0x7Fu)) >> 7));
 }
 
 /* tanh of a Q15 value (any range), Q15 */
@@ -104,15 +129,27 @@ AINL int32_t sin_ph(uint32_t ph)
 /* integer square root of a 32-bit value */
 AINL uint32_t isqrt32(uint32_t x)
 {
-    uint32_t r = 0, b = 1u << 30;
-    while (b > x)
+    uint32_t r, b = 1u << 30;
+    if (!x)
+        return 0;
+    if (x < (1u << 16))                     /* 4-step binary search for highest 4^k <= x */
+        b >>= 16;
+    if (x < (b >> 6))
+        b >>= 8;
+    if (x < (b >> 2))
+        b >>= 4;
+    if (x < b)
         b >>= 2;
+    x -= b;                                 /* first step always succeeds (b <= x < 4b) */
+    r = b;
+    b >>= 2;
     while (b) {
-        if (x >= r + b) {
-            x -= r + b;
-            r = (r >> 1) + b;
-        } else
-            r >>= 1;
+        uint32_t d = r + b;
+        r >>= 1;
+        if (x >= d) {
+            x -= d;
+            r += b;
+        }
         b >>= 2;
     }
     return r;
@@ -152,13 +189,25 @@ static inline int32_t inc_hz8(uint32_t inc) { return (int32_t)(((uint64_t)inc * 
 /* the state-variable filter's g = tan(pi f / FS), Q24, for f in Hz (integer) */
 AINL int32_t svf_g(int32_t hz)
 {
-    uint32_t x, i, f8;
-    hz = clampi(hz, 16, TANG_FMAX);
-    x = (uint32_t)hz * 512u;                 /* the table is linear in f: 512 steps up to TANG_FMAX */
-    i = x / TANG_FMAX;
-    if (i >= 512u)
+    uint32_t i, f8;
+    if (hz >= TANG_FMAX)
         return (int32_t)TAN_G[512];
-    f8 = (x - i * TANG_FMAX) * 256u / TANG_FMAX;
+    if (hz < 16)
+        hz = 16;
+#if TANG_FMAX == 19845
+    /* (hz * 512 * 256) / 19845 = (i << 8) | f8; exact for all hz in 0..19844 */
+    {
+        uint32_t pos = (uint32_t)(((uint64_t)((uint32_t)hz << 4) * 1772959037u) >> 32);
+        i = pos >> 8;
+        f8 = pos & 255u;
+    }
+#else
+    {
+        uint32_t x = (uint32_t)hz * 512u;   /* the table is linear in f: 512 steps up to TANG_FMAX */
+        i = x / TANG_FMAX;
+        f8 = (x - i * TANG_FMAX) * 256u / TANG_FMAX;
+    }
+#endif
     return (int32_t)(TAN_G[i] + (((TAN_G[i + 1u] - TAN_G[i]) * f8) >> 8));
 }
 

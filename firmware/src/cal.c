@@ -91,6 +91,7 @@ typedef struct {
     uint16_t ftime[8];           /* blocks each finger stays (0xFFFF: until the key is let go) */
     uint8_t ftap[8];             /* that finger is a quick tap (a fast envelope) */
     uint8_t note[8], nsrc[8], nheld;   /* the keys held (the last on top), and who holds them: 1 keys, 2 loop */
+    int16_t inc_pitch;           /* base + vibrato for inc[] (in the padding after nheld) */
     uint32_t touch_wait;         /* blocks to the next finger */
     int32_t osc[8];              /* each oscillator's last output (Q15) */
     int32_t pair[4];             /* each pair's last output */
@@ -130,6 +131,7 @@ AINL uint8_t cal_enc(int32_t x)
 static void cal_init(cal_t *c, uint32_t seed)
 {
     memset(c, 0, sizeof *c);
+    c->inc_pitch = -32768;       /* a design change always starts here, with new tuning */
     rnd_seed(&c->r, seed);
     {
         uint32_t i;
@@ -294,11 +296,14 @@ static void cal_release(cal_t *c, uint32_t who)
 static FAST void cal_hand(cal_t *c, const cal_design_t *d)
 {
     uint32_t k;
-    int down;
+    int down = 0;
     for (k = 0; k < 8u; k++)
-        if (c->gate[k] && c->ftime[k] != 0xFFFFu && !--c->ftime[k])
-            c->gate[k] = 0;
-    down = cal_fingers_down(c);
+        if (c->gate[k]) {
+            if (c->ftime[k] != 0xFFFFu && !--c->ftime[k])
+                c->gate[k] = 0;
+            else
+                down++;
+        }
     if (!down) {                                          /* (never none: one lands at once) */
         int32_t p = cal_pick(c, d);
         if (p >= 0)
@@ -341,14 +346,28 @@ static FAST int32_t cal_hyper(cal_t *c, const cal_design_t *d)
 }
 static __typeof__(&cal_hyper) volatile cal_hyper_fp = cal_hyper;   /* (the flash's way into the RAM code) */
 
+/* Q8 tap at time * (1 + mod / 2), mod Q15. At <= 700 samples the product fits in 32 bits. */
+AINL void cal_tap(int32_t time, int32_t mod, int32_t *ti, int32_t *fr)
+{
+    int32_t tq = ((Q16 + mod) * time) >> 8;
+    *ti = clampi(tq >> 8, 2, (int32_t)CAL_DLN - 3);
+    *fr = tq & 255;
+}
+
 /* one block (CTL samples), Q15 into out; 0 when it has gone quiet for good */
 static FAST int cal_render(cal_t *c, const cal_design_t *d, int32_t *out)
 {
     uint32_t i, k;
     int32_t h, gate, dmod_lfo, sharp_drv[4], depth[4], gp, total_fb = d->total_fb, drive = d->drive;
     int32_t del_fb = d->del_fb, del_mix = d->del_mix;
-    int32_t env_t[8], env_k[8], denv[8], env_e[8], del_tq[2];
-    int any = 0;
+    uint32_t dw, odd, nactive = 0;
+    const uint32_t *inc = c->inc;
+    int32_t env[8], denv[8], fb, dlast[2], dhalf[2], ti[2], fr[2];
+    const int32_t *src[8];
+    uint8_t index[8];
+    int32_t last_ms = -1, factor = 0, dout = d->out, del_mod = d->del_mod;
+    uint32_t del_src = d->del_src, gate_pairs = d->gate_pairs;
+    int32_t burst = d->burst, floor_ = 0;
     if (!c->live)
         return 0;
     if (c->mac[2]) {                                      /* ECHO: the delay wetter and longer; CHAOS: feedback, drive */
@@ -363,7 +382,14 @@ static FAST int cal_render(cal_t *c, const cal_design_t *d, int32_t *out)
     }
     /* the hyper LFO and what it moves */
     {
-        int32_t pul = c->mac[3] && cal_pulses(d->kind) ? cal_mac_exp(c->mac[3], R16(1.5)) : Q16;   /* PULSE */
+        int32_t pul = Q16;
+        if (c->mac[3]) {
+            int32_t rate = cal_mac_exp(c->mac[3], R16(1.5));
+            if (cal_pulses(d->kind))
+                pul = rate;
+            else
+                burst = mulq16(burst, rate);
+        }
         c->la += (uint32_t)(((uint64_t)(uint32_t)mulq16(d->lfo_a, pul) * 3116605u) >> 16);   /* Hz Q16 -> a block's step */
         c->lb += (uint32_t)(((uint64_t)(uint32_t)mulq16(d->lfo_b, pul) * 3116605u) >> 16);
     }
@@ -380,7 +406,7 @@ static FAST int cal_render(cal_t *c, const cal_design_t *d, int32_t *out)
                 c->ws_t[k] = mulq15(rnd_bi(&c->r), d->drift);
             }
         }
-        if (rnd_q15(&c->r) < (mulq16(d->burst, c->mac[3] && !cal_pulses(d->kind) ? cal_mac_exp(c->mac[3], R16(1.5)) : Q16) * 95) >> 10) {
+        if (rnd_q15(&c->r) < ((burst * 95) >> 10)) {
             /* (bursts: Q8 a second -> a block's chance, Q15; HAND makes them more or fewer) */
             k = (uint32_t)rnd_below(&c->r, 8);
             c->burst[k] = (uint16_t)rnd_in(&c->r, 20, 520);   /* 15 .. 380 ms */
@@ -404,123 +430,136 @@ static FAST int cal_render(cal_t *c, const cal_design_t *d, int32_t *out)
     c->base += (c->base_t - c->base) / 2;                 /* a new note: a quick snap, not a glide */
     c->vph += 27000000u;                                  /* the vibrato: ~5.5 Hz, small */
     {
-        uint32_t j;
-        int32_t v16 = (mulq15(sin_ph(c->vph), d->vib) * 16) >> 15;
-        for (j = 0; j < 8u; j++)
-            c->inc[j] = pitch_inc(c->base + d->tune[j] + v16);
+        int32_t pitch = c->base + (mulq15(sin_ph(c->vph), d->vib) >> 11);
+        if (pitch != c->inc_pitch) {
+            for (k = 0; k < 8u; k++)
+                c->inc[k] = pitch_inc(pitch + d->tune[k]);
+            c->inc_pitch = (int16_t)pitch;
+        }
     }
-    /* the envelopes: towards 1 (a sensor, a burst, a side's hold) or 0, slow or fast */
+    /* The side's hold depends on fingers only. Bursts open individual plates. */
     for (k = 0; k < 8u; k++) {
-        uint32_t p = k >> 1, side = k >> 2;
-        int on = c->gate[k] || c->burst[k];
-        int32_t floor_ = 0;
+        uint32_t p = k >> 1;
+        if (!(k & 3u)) {
+            const uint8_t *g = c->gate + k;
+            floor_ = (g[0] | g[1] | g[2] | g[3]) ? d->hold[k >> 2] : 0;
+        }
+        int32_t target = (c->gate[k] || c->burst[k] ? Q15 : floor_) << 8;
+        int32_t e = env[k] = c->env[k];
         if (c->burst[k])
             c->burst[k]--;
-        if (!on) {                                       /* a side's hold: the others of a side touched */
-            uint32_t j;
-            for (j = side * 4u; j < side * 4u + 4u; j++)
-                if (c->gate[j])
-                    floor_ = d->hold[side];
+        if (e != target) {
+            int32_t ms = c->burst[k] || (c->gate[k] && c->ftap[k]) ? 8
+                       : target > e ? d->att[p] : c->hush ? 30 : d->rel[p];
+            if (ms != last_ms) {                          /* often shared by both partners */
+                factor = cal_ex(ms);
+                last_ms = ms;
+            }
+            e = target + mulq16(e - target, factor);
+            if (absi(e - target) < 32 << 8)
+                e = target;
+            c->env[k] = e;                                /* exact endpoint, even when the ramp rounds short */
         }
-        env_t[k] = (on ? Q15 : floor_) << 8;
-        env_k[k] = c->burst[k] || (c->gate[k] && c->ftap[k]) ? cal_ex_fp(8)
-                   : env_t[k] > c->env[k] ? cal_ex_fp(d->att[p]) : cal_ex_fp(c->hush ? 30 : d->rel[p]);
-        {
-            int32_t e1 = env_t[k] + mulq16(c->env[k] - env_t[k], env_k[k]);
-            if (absi(e1 - env_t[k]) < 32 << 8)           /* (-60 dB: there) */
-                e1 = env_t[k];
-            denv[k] = (e1 - c->env[k]) / (int32_t)CTL;
-            env_e[k] = e1;
+        if (env[k] || target) {
+            uint32_t route = d->src[p];
+            denv[k] = (e - env[k]) / (int32_t)CTL;
+            index[nactive++] = (uint8_t)k;
+            /* SIDE and CROSS are the pair-index XOR masks 1 and 2. Partners see the latest
+             * oscillator. An idle partner is already zero: a ramp ending at zero leaves
+             * less than CTL in Q23 on the last sample, hence zero after the >> 8. */
+            src[k] = route == CSRC_PARTNER ? &c->osc[k ^ 1u] : route == CSRC_TOTAL ? &fb : &c->pair[p ^ route];
         }
-        if (c->env[k] || denv[k] || env_t[k])
-            any = 1;
     }
-    if (!any && !c->awake && absi(c->dlast[0]) < 16 && absi(c->dlast[1]) < 16 && absi(c->fb) < 16) {
+    if (!nactive && !c->awake && absi(c->dlast[0]) < 16 && absi(c->dlast[1]) < 16 && absi(c->fb) < 16) {
         c->live = 0;
         for (i = 0; i < CTL; i++)
             out[i] = 0;
         return 0;
     }
     gp = Q15 - mulq15(d->gate_depth, Q15 - c->gate_s);    /* the gated pairs' level now */
-    {   /* the delay's sweep by the hyper LFO: once a block (warped by the voices, it is worked out a sample) */
-        int32_t m = mulq15(dmod_lfo, d->del_mod);
+    fb = c->fb;
+    dw = c->dw;
+    odd = c->odd;
+    for (k = 0; k < 2u; k++)
+        dhalf[k] = c->dhalf[k];
+    if (!del_src) {
+        int32_t mod = (dmod_lfo * del_mod) >> 15;
         for (k = 0; k < 2u; k++)
-            del_tq[k] = (d->del_t[k] << 8) + mulq15(m, d->del_t[k] << 7);
+            cal_tap(d->del_t[k], mod, &ti[k], &fr[k]);
     }
     for (i = 0; i < CTL; i++) {
-        int32_t y = 0, s, mod_in[4], dy;
-        for (k = 0; k < 4u; k++) {                        /* each pair's source, a sample late */
-            switch (d->src[k]) {
-            case CSRC_SIDE: mod_in[k] = c->pair[k ^ 1u]; break;
-            case CSRC_CROSS: mod_in[k] = c->pair[k ^ 2u]; break;
-            case CSRC_TOTAL: mod_in[k] = c->fb; break;
-            default: mod_in[k] = 0; break;               /* the partner: below */
+        int32_t y = 0, s, dy;
+        int32_t sum[4] = {0};                              /* keep the previous pairs available for FM */
+        uint32_t gates = gate_pairs;
+        for (k = 0; k < nactive; k++) {
+            uint32_t j = index[k], p = j >> 1, step = inc[j];
+            int32_t t, e = (env[j] += denv[j]) >> 8;
+            if (!e) {                                     /* a ramp can cross zero within the block */
+                c->osc[j] = 0;
+                continue;
             }
+            if (depth[p]) {
+                int32_t m = clampi((*src[j] * depth[p]) >> 15, -31130, 31130);
+                step = (uint32_t)(((uint64_t)step * (uint32_t)(Q15 + m)) >> 15);
+            }
+            c->ph[j] += step;
+            t = (int32_t)(c->ph[j] >> 16);
+            t = (t < 32768 ? t : 65535 - t) * 2 - Q15;
+            /* Triangle, sharp_drv, tanh output and envelope are all bounded by Q15. */
+            c->osc[j] = t = tanh_q15((t * sharp_drv[p]) >> 12);
+            sum[p] += (t * e) >> 15;
         }
         for (k = 0; k < 4u; k++) {
-            int32_t pa = 0;
-            uint32_t j;
-            for (j = k * 2u; j < k * 2u + 2u; j++) {
-                int32_t m, t, e;
-                uint32_t inc = c->inc[j];
-                c->env[j] += denv[j];
-                e = c->env[j] >> 8;
-                if (!e) {
-                    c->osc[j] = 0;
-                    continue;
-                }
-                m = d->src[k] == CSRC_PARTNER ? c->osc[j ^ 1u] : mod_in[k];
-                m = mulq15(m, depth[k]);                  /* FM: the increment x (1 + m), m within +-0.95 */
-                m = clampi(m, -31130, 31130);
-                inc = (uint32_t)((int64_t)inc + (((int64_t)inc * m) >> 15));
-                c->ph[j] += inc;
-                t = (int32_t)(c->ph[j] >> 16);            /* a triangle, -Q15 .. Q15 */
-                t = (t < 32768 ? t : 65535 - t) * 2 - Q15;
-                t = tanh_q15(mulq12(t, sharp_drv[k]));    /* pushed towards a square */
-                c->osc[j] = t;
-                pa += mulq15(t, e);
-            }
-            pa >>= 1;
-            if ((d->gate_pairs >> k) & 1u)
-                pa = mulq15(pa, gp);
+            int32_t pa = sum[k] >> 1;
+            if (gates & 1u)
+                pa = (pa * gp) >> 15;
+            gates >>= 1;
             c->pair[k] = pa;
             y += pa;
         }
         y >>= 1;
-        /* the delay: two lines at FS / 2, swept by the hyper LFO or warped by the upper pairs */
-        {
-            int32_t mod = d->del_src ? mulq15((c->pair[2] + c->pair[3]) >> 1, d->del_mod) : 0;
+        /* The LFO taps and write head stay put across a half-rate pair of samples. */
+        if (del_src || !odd || !i) {
+            int32_t mod = del_src ? (((c->pair[2] + c->pair[3]) >> 1) * del_mod) >> 15 : 0;
             for (k = 0; k < 2u; k++) {
-                int32_t tq = d->del_src ? (d->del_t[k] << 8) + mulq15(mod, d->del_t[k] << 7) : del_tq[k];   /* Q8 */
-                int32_t ti = tq >> 8, fr = tq & 255, r0, r1, a0, a1;
-                ti = clampi(ti, 2, (int32_t)CAL_DLN - 3);
-                r0 = (int32_t)c->dw - ti;
+                int32_t r0, r1, a0, a1;
+                if (del_src)
+                    cal_tap(d->del_t[k], mod, &ti[k], &fr[k]);
+                r0 = (int32_t)dw - ti[k];
                 if (r0 < 0)
                     r0 += CAL_DLN;
-                r1 = r0 - 1 < 0 ? (int32_t)CAL_DLN - 1 : r0 - 1;
+                r1 = r0 ? r0 - 1 : (int32_t)CAL_DLN - 1;
                 a0 = cal_dec(c->dl[k][r0]);
                 a1 = cal_dec(c->dl[k][r1]);
-                c->dlast[k] = a0 + (((a1 - a0) * fr) >> 8);
+                dlast[k] = a0 + (((a1 - a0) * fr[k]) >> 8);
             }
-            if (c->odd) {
-                for (k = 0; k < 2u; k++)
-                    c->dl[k][c->dw] = cal_enc((c->dhalf[k] + y + mulq15(c->dlast[k ^ 1u], del_fb)) >> 1);
-                if (++c->dw >= CAL_DLN)
-                    c->dw = 0;
-            } else
-                for (k = 0; k < 2u; k++)
-                    c->dhalf[k] = y + mulq15(c->dlast[k ^ 1u], del_fb);
-            c->odd ^= 1u;
-            dy = (c->dlast[0] + c->dlast[1]) >> 1;
-            y += mulq15(dy - y, del_mix);
         }
-        /* the drive, and the total feedback (the output, saturated, low-passed, back into the modulation) */
+        for (k = 0; k < 2u; k++) {
+            int32_t x = y + ((dlast[k ^ 1u] * del_fb) >> 15);
+            if (odd)
+                c->dl[k][dw] = cal_enc((dhalf[k] + x) >> 1);
+            else
+                dhalf[k] = x;
+        }
+        if (odd && ++dw >= CAL_DLN)
+            dw = 0;
+        odd ^= 1u;
+        dy = (dlast[0] + dlast[1]) >> 1;
+        /* |y| <= 2 * max(TANH_Q15) = 65490, |dy| <= 32767. The difference times
+         * del_mix can overflow, but the weighted sum is bounded by 65490 * Q15.
+         * One shift keeps exactly the floor of y + mulq15(dy - y, del_mix). */
+        y = (y * (Q15 - del_mix) + dy * del_mix) >> 15;
         s = tanh_q15(mulq12(y, drive));
-        c->fb += (mulq15(s, total_fb) - c->fb) >> 3;
-        out[i] = mulq12(s, d->out);
+        fb += (((s * total_fb) >> 15) - fb) >> 3;
+        out[i] = mulq12(s, dout);
     }
-    for (k = 0; k < 8u; k++)
-        c->env[k] = env_e[k];                            /* (exactly where the block was going: never stuck short) */
+    for (k = 0; k < 2u; k++) {
+        c->dhalf[k] = dhalf[k];
+        c->dlast[k] = dlast[k];
+    }
+    c->fb = fb;
+    c->dw = dw;
+    c->odd = (uint8_t)odd;
     return 1;
 }
 static __typeof__(&cal_render) volatile cal_render_fp = cal_render;   /* (the flash's way into the RAM code) */

@@ -193,6 +193,9 @@ typedef struct {
     svf_t flt;                   /* the DJ filter (KNOB 1) */
     int32_t f_oct, f_q, f_amt;   /* its cutoff (log2 Hz, Q16), Q (Q12) and wet share (Q15) as they glide */
     uint8_t f_hp;                /* high-pass (else low-pass) */
+    uint16_t f_q_c;              /* cached filter Q (0: uncached) */
+    int32_t f_oct_c;             /* cached filter cutoff (log2 Hz, Q16) */
+    svf_c f_c;                   /* cached SVF coefficients */
     uint32_t cr_ph;              /* the crush's sample-rate reduction: its phase, the sample it holds */
     int32_t cr_hold;
 } layer_t;
@@ -247,6 +250,7 @@ static looper_t loop[NLAYER] POOL;
 typedef struct { uint16_t wait, len; uint8_t note, vel; } vq_t;   /* (len 0: a free place) */
 static vq_t vq[NLAYER][VQ_N];
 static struct { uint8_t note; uint16_t left; } vo[NLAYER][VQ_N];
+static uint8_t lv_busy;                  /* VARY: bit l set when any slot in vq[l]/vo[l] is active */
 static uint32_t vs_blk[NLAYER];          /* VARY's strum: the block a loop note was last struck in, the strum's */
 static uint8_t vs_idx[NLAYER], vs_on[NLAYER];
 static uint16_t vs_gap[NLAYER];
@@ -435,12 +439,19 @@ typedef struct {
                                   * last dry sample (the half-band's one sample of delay) */
     int64_t ein, eout;           /* the mean squares, dry and wet, as they follow (x 256) */
     int32_t g, gp;               /* the level brought back, Q16: wanted, and as the last block ended (it glides) */
+    int32_t amt_c, g1_c;         /* cached amount (0: uncached) and first-stage drive, Q12 */
+    uint16_t b_c, fb_c, g2_c, beta_c, tone_c, w_c;   /* cached amt-derived coefficients */
 } dist_t;
 static dist_t dist[NLAYER];
 #define DS_EMPH 3110             /* 1 - e^(-2 pi 700 / FS), Q15 */
 AINL int32_t ds_asym(int32_t u)  /* the first stage's curve: tanh, clipping at 5/8 below */
 {
-    return u >= 0 ? tanh_q15(u) : (tanh_q15((u * 8) / 5) * 5) / 8;
+    if (u >= 0)
+        return tanh_q15(u);
+    {
+        int32_t q = (int32_t)(((uint64_t)((uint32_t)(-u) * 8u) * 0xCCCCCCCDull) >> 34);
+        return -((tanh_q15(q) * 5) >> 3);
+    }
 }
 AINL int32_t ds_stage(int32_t e, int32_t g1, int32_t b, int32_t fb, int32_t g2)   /* the two stages (e biased) */
 {
@@ -456,50 +467,83 @@ static int32_t ds_log2(int64_t v)            /* log2 of a mean square, Q16 */
     }
     return log2_q16((uint32_t)(v > 0 ? v : 1)) + (e << 16);
 }
-static void dist_block(dist_t *d, int32_t *x, uint32_t n, int32_t want)
+static __attribute__((noinline)) void dist_block(dist_t *d, int32_t *x, uint32_t n, int32_t want)
 {
     int32_t a, g1, b, fb, g2, tone, w, beta, g0 = d->gp, gs, i;
     int64_t sin = 0, sout = 0;
+    int32_t pre, post, dc, lp, env, ep, ymp, yp, dryp;
+    if (!want && !d->amt)
+        return;
     d->amt += ((want << 8) - d->amt) >> 2;
     if (!want && d->amt < 64) {                  /* (off: from silence when it comes in again) */
         memset(d, 0, sizeof *d);
         d->g = d->gp = Q16;
         return;
     }
-    a = d->amt >> 8;
-    g1 = (int32_t)((2048u * (uint64_t)exp2_q16(d->amt * 6 / 100 * 256)) >> 16);   /* x 0.5 .. x 32, Q12 */
-    b = 3277 + d->amt * 6554 / 25600;            /* the bias, 0.1 .. 0.3 */
-    fb = ds_asym(b);
-    g2 = 4096 + d->amt * 6144 / 25600;           /* x 1 .. x 2.5, Q12 */
-    beta = 4915 + d->amt * 6554 / 25600;         /* the first stage's bias: 0.15 .. 0.35 of the input's peak */
-    tone = 29430 - d->amt * (29430 - 19800) / 25600;   /* 16 kHz .. 6.5 kHz */
-    w = a >= 6 ? Q15 : d->amt * Q15 / (6 * 256);
+    if (d->amt != d->amt_c) {
+        a = d->amt >> 8;
+        d->g1_c = (int32_t)((2048u * (uint64_t)exp2_q16(d->amt * 6 / 100 * 256)) >> 16);   /* x 0.5 .. x 32, Q12 */
+        b = 3277 + d->amt * 6554 / 25600;            /* the bias, 0.1 .. 0.3 */
+        d->b_c = (uint16_t)b;
+        d->fb_c = (uint16_t)ds_asym(b);
+        d->g2_c = (uint16_t)(4096 + d->amt * 6144 / 25600);           /* x 1 .. x 2.5, Q12 */
+        d->beta_c = (uint16_t)(4915 + d->amt * 6554 / 25600);         /* the first stage's bias: 0.15 .. 0.35 of the input's peak */
+        d->tone_c = (uint16_t)(29430 - d->amt * (29430 - 19800) / 25600);   /* 16 kHz .. 6.5 kHz */
+        d->w_c = (uint16_t)(a >= 6 ? Q15 : d->amt * Q15 / (6 * 256));
+        d->amt_c = d->amt;
+    }
+    g1 = d->g1_c;
+    b = d->b_c;
+    fb = d->fb_c;
+    g2 = d->g2_c;
+    beta = d->beta_c;
+    tone = d->tone_c;
+    w = d->w_c;
     gs = (d->g - g0) / (int32_t)n;
+    pre = d->pre;
+    post = d->post;
+    dc = d->dc;
+    lp = d->lp;
+    env = d->env;
+    ep = d->ep;
+    ymp = d->ymp;
+    yp = d->yp;
+    dryp = d->dryp;
     for (i = 0; i < (int32_t)n; i++) {
         int32_t dry = x[i], e, ym, y, o;
-        d->pre += mulq15(dry - d->pre, DS_EMPH);
-        e = 2 * dry - d->pre;                    /* the highs +6 dB */
-        d->env = absi(e) > d->env ? absi(e) : d->env - (d->env >> 12);
-        e += mulq15(d->env, beta);               /* (a bias in step with the level: the clipping stays lopsided --
+        pre += mulq15(dry - pre, DS_EMPH);
+        e = 2 * dry - pre;                       /* the highs +6 dB */
+        env = absi(e) > env ? absi(e) : env - (env >> 12);
+        e += mulq15(env, beta);                  /* (a bias in step with the level: the clipping stays lopsided --
                                                   * even harmonics -- however hard it is driven) */
-        ym = ds_stage((d->ep + e) >> 1, g1, b, fb, g2);
+        ym = ds_stage((ep + e) >> 1, g1, b, fb, g2);
         y = ds_stage(e, g1, b, fb, g2);
-        o = (d->ymp + 2 * d->yp + ym) >> 2;      /* (one sample late) */
-        d->ep = e;
-        d->ymp = ym;
-        d->yp = y;
-        d->post += mulq15(o - d->post, DS_EMPH);
-        o = (o + d->post) >> 1;                  /* the highs -6 dB again */
-        d->dc += (((o << 8) - d->dc) * 37) >> 15;   /* (~8 Hz) */
-        o -= d->dc >> 8;
-        d->lp += mulq15(o - d->lp, tone);
-        o = d->lp;
-        sin += (int64_t)d->dryp * d->dryp;
+        o = (ymp + 2 * yp + ym) >> 2;            /* (one sample late) */
+        ep = e;
+        ymp = ym;
+        yp = y;
+        post += mulq15(o - post, DS_EMPH);
+        o = (o + post) >> 1;                     /* the highs -6 dB again */
+        dc += (((o * 256) - dc) * 37) >> 15;   /* (~8 Hz) */
+        o -= dc >> 8;
+        lp += mulq15(o - lp, tone);
+        o = lp;
+        sin += (int64_t)dryp * dryp;
         sout += (int64_t)o * o;
-        o = (int32_t)(((int64_t)o * (g0 + gs * (i + 1))) >> 16);
-        x[i] = d->dryp + mulq15(o - d->dryp, w);
-        d->dryp = dry;
+        g0 += gs;
+        o = (int32_t)(((int64_t)o * g0) >> 16);
+        x[i] = dryp + mulq15(o - dryp, w);
+        dryp = dry;
     }
+    d->pre = pre;
+    d->post = post;
+    d->dc = dc;
+    d->lp = lp;
+    d->env = env;
+    d->ep = ep;
+    d->ymp = ymp;
+    d->yp = yp;
+    d->dryp = dryp;
     d->gp = d->g;
     d->ein += (sin - d->ein) >> 8;
     d->eout += (sout - d->eout) >> 8;
@@ -510,18 +554,13 @@ static void dist_block(dist_t *d, int32_t *x, uint32_t n, int32_t want)
 #define LAYER_GAIN 7373          /* Q12, x 1.8: one layer at 0.1 RMS reads -15 dBFS */
 
 /* A layer's limiter, after its engine: a resonance the hand finds, an index that swells long after the
- * sound was measured, never take one layer past LIM. The peak of a block sets the gain of the next (instant
- * attack, the block's overshoot left to the master's soft ceiling), released over ~200 ms. */
+ * sound was measured, never take one layer past LIM. The peak sets the gain at the end of this block
+ * (the glide's overshoot left to the master's soft ceiling), released over ~200 ms. */
 #define LIM 19661                /* 0.6, Q15 */
-static void lim_block(int32_t *env, int32_t *g, int32_t *x, uint32_t n)
+static int lim_apply(int32_t *env, int32_t *g, int32_t *x, uint32_t n, int32_t pk)
 {
-    int32_t pk = 0, want, g0 = *g, dg;
+    int32_t want, g0 = *g, dg;
     uint32_t i;
-    for (i = 0; i < n; i++) {
-        int32_t a = absi(x[i]);
-        if (a > pk)
-            pk = a;
-    }
     if (pk > *env)
         *env = pk;
     else
@@ -529,12 +568,62 @@ static void lim_block(int32_t *env, int32_t *g, int32_t *x, uint32_t n)
     want = *env > LIM ? (int32_t)((uint32_t)LIM * 32768u / (uint32_t)*env) : Q15;
     if (want > g0 && g0 < Q15)
         want = g0 + ((want - g0) >> 3);          /* back up gently */
+    if (g0 == Q15 && want == Q15)
+        return 0;
     dg = (want - g0) / (int32_t)n;
     for (i = 0; i < n; i++) {
         g0 += dg;
         x[i] = mulq15(x[i], g0);
     }
     *g = want;
+    return 1;
+}
+
+#ifdef HOST
+/* The host's single-sound renderer supplies samples already scaled by LAYER_GAIN. */
+static void lim_block(int32_t *env, int32_t *g, int32_t *x, uint32_t n)
+{
+    int32_t pk = 0;
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        pk = maxi(pk, absi(x[i]));
+    lim_apply(env, g, x, n, pk);
+}
+#endif
+
+/* The last sample can trigger limiting of the whole block. Keep the rounded pre-level
+ * samples until we know the steady, undistorted mix really can bypass the limiter. */
+static int32_t layer_level(layer_t *y, dist_t *d, int32_t *buf, int32_t want, int32_t g, int32_t dg)
+{
+    int32_t scaled[CTL], peak = 0, meter = 0;
+    int32_t *src = buf;
+    uint32_t i;
+    if (!want && !d->amt && y->lim_g == Q15 && !dg) {
+        for (i = 0; i < CTL; i++) {
+            int32_t x = mulq12(buf[i], LAYER_GAIN);
+            scaled[i] = x;
+            peak = maxi(peak, absi(x));
+            buf[i] = (int32_t)(((int64_t)x * g) >> 14);
+            meter = maxi(meter, absi(buf[i]));
+        }
+        if (!lim_apply(&y->lim_env, &y->lim_g, scaled, CTL, peak))
+            return meter;
+        src = scaled;
+        meter = 0;
+    } else {
+        for (i = 0; i < CTL; i++) {
+            buf[i] = mulq12(buf[i], LAYER_GAIN);
+            peak = maxi(peak, absi(buf[i]));
+        }
+        lim_apply(&y->lim_env, &y->lim_g, buf, CTL, peak);
+        dist_block(d, buf, CTL, want);
+    }
+    for (i = 0; i < CTL; i++) {
+        g += dg;
+        buf[i] = (int32_t)(((int64_t)src[i] * g) >> 14);
+        meter = maxi(meter, absi(buf[i]));
+    }
+    return meter;
 }
 
 /* --------------------------------------------------------- events --- */
@@ -1011,6 +1100,7 @@ static void loop_cmd(uint32_t l, uint32_t type)
         p->vary = 0;
         memset(vq[l], 0, sizeof vq[l]);
         memset(vo[l], 0, sizeof vo[l]);
+        lv_busy &= (uint8_t)~(1u << l);
         p->play = 0;
         p->mute = 0;
         p->ntrk = 0;
@@ -1240,6 +1330,7 @@ static void vq_strike(uint32_t l, uint32_t note, uint32_t vel, uint32_t len)
     note_vel = 127;
     vo[l][slot].note = (uint8_t)note;
     vo[l][slot].left = (uint16_t)clampi((int32_t)len, 1, 0xFFFF);
+    lv_busy |= (uint8_t)(1u << l);
 }
 /* .. or in wait blocks */
 static void vq_add(uint32_t l, uint32_t wait, uint32_t note, uint32_t vel, uint32_t len)
@@ -1255,6 +1346,7 @@ static void vq_add(uint32_t l, uint32_t wait, uint32_t note, uint32_t vel, uint3
             vq[l][i].len = (uint16_t)clampi((int32_t)len, 1, 0xFFFF);
             vq[l][i].note = (uint8_t)note;
             vq[l][i].vel = (uint8_t)vel;
+            lv_busy |= (uint8_t)(1u << l);
             return;
         }
 }
@@ -1323,17 +1415,24 @@ static void loop_strike(uint32_t l, looper_t *p, loop_trk_t *t, uint32_t raw)
 /* a block: VARY's notes due struck, those whose time is up let go (the loops stopped: nothing more struck) */
 static void lv_tick(uint32_t l)
 {
-    uint32_t i;
+    uint32_t i, any = 0;
+    if (!((lv_busy >> l) & 1u))
+        return;
     for (i = 0; i < VQ_N; i++) {
         vq_t *q = &vq[l][i];
         if (q->len && (!loop[l].play || !--q->wait)) {
-            if (loop[l].play)
+            if (loop[l].play) {
                 vq_strike(l, q->note, q->vel, q->len);
+                any = 1;                         /* (vq_strike may allocate a vo slot < i: keep scanning next block) */
+            }
             q->len = 0;
         }
         if (vo[l][i].left && !--vo[l][i].left)
             note_off(l, vo[l][i].note, SRC_LOOP);
+        any |= q->len | vo[l][i].left;
     }
+    if (!any)
+        lv_busy &= (uint8_t)~(1u << l);
 }
 /* a note tied over the loop's end, going round: still sounding (a drone, a pad: it goes on, one note), or died
  * away -- more than 18 dB under its loudest (a pluck, a bell, held to the end: it is struck again, as the loop's
@@ -1865,29 +1964,48 @@ static void org_render(uint32_t l)               /* the layer's organism */
     or_ticks[l] = COST_NOW() - c0;
 }
 static volatile uint8_t diag_nofx;               /* (a diagnostic build's benchmark: the delay and reverb skipped) */
-static uint32_t fx_quiet;                        /* (blocks the effects have had nothing in and nothing out) */
+#define DL_QUIET_MAX 2760u                       /* (> DL_N / 16 blocks of silence: entire delay line is zero) */
+static uint16_t dl_quiet;
+static uint8_t fx_quiet, fx_dirty;               /* reverb quiet count saturates at 64 */
+enum { FX_SENDS = 1, FX_RETURNS = 2 };           /* CPU0: sends pending, returns may still need clearing */
 static FAST void fx_render(void)                 /* the master delay, then the reverb (its echoes into it too) */
 {
-    uint32_t c0 = COST_NOW(), i, any = 0, pk = 0;
-    for (i = 0; i < CTL; i++)                    /* (cleared here: RAM code cannot call the flash's memset) */
+    uint32_t c0 = COST_NOW(), i, any_dl = 0, any_rv = 0, rv_in;
+    for (i = 0; i < CTL; i++) {                  /* (cleared here: RAM code cannot call the flash's memset) */
         fx_l[i] = fx_r[i] = 0;
+        any_dl |= (uint32_t)fx_dl[i];
+        any_rv |= (uint32_t)fx_rv[i];
+    }
     if (diag_nofx) {
         fx_ticks = 0;
         return;
     }
-    for (i = 0; i < CTL; i++)
-        any |= (uint32_t)(fx_dl[i] | fx_rv[i]);
-    if (!any && fx_quiet >= 64u) {               /* nothing sent, their tails long gone: not run (no work, no sound) */
-        fx_ticks = 0;
+    rv_in = any_rv;
+    if (any_dl || dl_quiet < DL_QUIET_MAX) {     /* skip delay completely when its line is guaranteed silent */
+        uint32_t df = dl_block(fx_dl, fx_l, fx_r, fx_rv);
+        rv_in |= df & 4u;                        /* (audible delay echoes added to fx_rv) */
+        if (!any_dl && !(df & 1u) && (uint32_t)(dl.prev + 8) < 17u && (uint32_t)(mulq15(dl.lp, dl_mix) + 8) < 17u) {
+            if (++dl_quiet >= DL_QUIET_MAX)
+                dl.lp = dl.prev = 0;
+        } else
+            dl_quiet = 0;
+    } else
+        dl.t = dl_t_want;
+    if (!rv_in && fx_quiet >= 64u) {             /* reverb silent: skip rv_block (no work, no sound) */
+        fx_ticks = COST_NOW() - c0;
         return;
     }
-    dl_block(fx_dl, fx_l, fx_r, fx_rv);
     rv_block(fx_rv, fx_l, fx_r, CTL);            /* (its tail goes on with no layer sounding) */
-    for (i = 0; i < CTL; i++) {
-        uint32_t a = (uint32_t)(fx_l[i] < 0 ? -fx_l[i] : fx_l[i]) | (uint32_t)(fx_r[i] < 0 ? -fx_r[i] : fx_r[i]);
-        pk = a > pk ? a : pk;
-    }
-    fx_quiet = !any && pk < 8u ? fx_quiet + 1u : 0u;   /* (out below -72 dB, nothing in: quiet a while) */
+    if (!rv_in) {
+        for (i = 0; i < CTL; i++)
+            if ((uint32_t)(fx_l[i] + 7) >= 15u || (uint32_t)(fx_r[i] + 7) >= 15u) {
+                fx_quiet = 0;
+                goto fx_done;
+            }
+        fx_quiet++;                              /* (out below -72 dB, nothing in: quiet a while; < 64 here) */
+    } else
+        fx_quiet = 0;
+fx_done:
     fx_ticks = COST_NOW() - c0;
 }
 static __typeof__(&fx_render) volatile fx_render_p = fx_render;   /* (the flash's way in: RAM code is out of a call's reach) */
@@ -1910,6 +2028,8 @@ static void blk_render(void)
     uint32_t cst[NVOICE + NLAYER + 1u], s0 = 0, s1, l, k, j, n = 0, i;
     uint8_t ord[NVOICE + NLAYER + 1u];           /* (0 .. NVOICE-1 a voice, then the organisms, then the effects) */
     int any1 = 0;
+    int run_fx = (fx_dirty & FX_SENDS) || fx_quiet < 64u || dl_quiet < DL_QUIET_MAX;
+    uint32_t macros = 0, nh = 0;
     for (l = 0; l < NLAYER; l++) {
         layer_t *y = &lay[l];
         mod_block(l);                            /* (the modulation: its LFOs a step on, its offsets) */
@@ -1919,19 +2039,29 @@ static void blk_render(void)
             else
                 change_apply(l);
         }
-        for (i = 0; i < NMAC; i++) {
-            int32_t m = mod_val(l, MD_MAC1 + i, lay_mac[l][i], -MAC_MAX, MAC_MAX), a = m < 0 ? -m : m, q = (int32_t)isqrt32((uint32_t)(a * MAC_MAX));
-            blk_mac[l][i] = (int8_t)m;
-            blk_felt[l][i] = (int8_t)(m < 0 ? -q : q);   /* (the organisms' macros felt early: the square root of the
-                                                          * turn; FM and ANIMA take theirs as turned) */
-        }
     }
     audio_worker_check();
-    {   /* several HIVE voices at once: each thinned (hive.c hv_thin) */
-        uint32_t nh = 0;
-        for (k = 0; k < NVOICE; k++)
-            nh += vox[k].sounding && lay[vox[k].layer].engine == ENG_HIVE;
-        hv_thin = (uint8_t)(nh >= 3u);
+    /* A fade can hand a voice to a later layer during layer_voices, after the deal.
+     * Include those destinations as well as all organisms (rendered even when quiet). */
+    for (k = 0; k < NVOICE; k++) {
+        const voice_t *v = &vox[k];
+        if (v->sounding) {
+            macros |= 1u << v->layer;
+            nh += lay[v->layer].engine == ENG_HIVE;
+        }
+        if (v->pend)
+            macros |= 1u << v->pend_layer;
+    }
+    hv_thin = (uint8_t)(nh >= 3u);
+    for (l = 0; l < NLAYER; l++) {
+        if (!(macros & (1u << l)) && !eng_organism(lay[l].engine))
+            continue;
+        for (i = 0; i < NMAC; i++) {
+            int32_t m = mod_val(l, MD_MAC1 + i, lay_mac[l][i], -MAC_MAX, MAC_MAX);
+            blk_mac[l][i] = (int8_t)m;
+            blk_felt[l][i] = mac_feel(m);        /* (the organisms' macros felt early: the square root of the
+                                                  * turn; FM and ANIMA take theirs as turned) */
+        }
     }
     for (k = 0; k < NVOICE + NLAYER + 1u; k++) {  /* (the work by its last cost, the dearest first ..) */
         uint32_t c;
@@ -1949,6 +2079,8 @@ static void blk_render(void)
             c = org_cost[l] ? org_cost[l] : eng_cost[lay[l].engine];
         } else {
             fx_core = 0;
+            if (!run_fx)
+                continue;
             c = fx_ticks;
         }
         cst[k] = c;
@@ -1957,11 +2089,12 @@ static void blk_render(void)
         ord[j] = (uint8_t)k;
         n++;
     }
-    if (audio_worker_online) {
+    if (audio_worker_online && n > 1u) {
+        uint32_t n1 = 0;
         s1 = 0;
-        for (j = 0; j < n; j++) {                /* (.. each to the core with less so far) */
+        for (j = 0; j < n; j++) {                /* (.. balanced LPT; CPU1 has IRQs off so it takes ties/heaviest) */
             k = ord[j];
-            if (k == NVOICE + NLAYER || s1 <= s0) {   /* (the effects on CPU1) */
+            if (s1 <= s0) {
                 if (k < NVOICE)
                     vr_core[k] = 1;
                 else if (k < NVOICE + NLAYER)
@@ -1969,17 +2102,28 @@ static void blk_render(void)
                 else
                     fx_core = 1;
                 s1 += cst[k];
+                n1++;
             } else
                 s0 += cst[k];
         }
-        any1 = audio_worker_submit(blk_job, 0);
+        if (n1)
+            any1 = audio_worker_submit(blk_job, 0);
     }
     if (!any1) {                                 /* (CPU1 off, or not free: all here) */
         memset(vr_core, 0, sizeof vr_core);
         memset(or_core, 0, sizeof or_core);
         fx_core = 0;
     }
-    if (!fx_core)
+    if (!run_fx) {
+        if (fx_dirty & FX_RETURNS) {              /* the last quiet block may still have samples below 8 */
+            memset(fx_l, 0, sizeof fx_l);
+            memset(fx_r, 0, sizeof fx_r);
+        }
+        if (!diag_nofx)
+            dl.t = dl_t_want;
+        fx_ticks = 0;
+        fx_dirty = 0;
+    } else if (!fx_core)
         fx_render_p();
     for (k = 0; k < NVOICE; k++)
         if (vox[k].sounding && !vr_core[k] && !eng_organism(lay[vox[k].layer].engine))
@@ -1994,35 +2138,93 @@ static void blk_render(void)
                 vr_alive[k] = 1;
                 vr_ticks[k] = 0;
                 vr_lay[k] = vox[k].layer;
+                if (vox[k].eng == ENG_ANIMA)
+                    vmem[k].an.cache_hits = vmem[k].an.cache_wish = 0;
+                else if (vox[k].eng == ENG_DRUID) {
+                    uint32_t j;
+                    vmem[k].dr.tuned_st = 0;
+                    for (j = 0; j < DR_NSTR; j++)
+                        vmem[k].dr.s[j].inc = 0;
+                } else if (vox[k].eng == ENG_FM) {
+                    uint32_t j;
+                    for (j = 0; j < 6u; j++)
+                        vox[k].fm.n.op[j].level_in = -1;
+                }
             }
         for (l = 0; l < NLAYER; l++)
             if (or_core[l]) {
                 memset(or_buf[l], 0, sizeof or_buf[l]);
                 or_live[l] = 1;
                 or_ticks[l] = 0;
+                if (lay[l].engine == ENG_CAL)
+                    cal_rt[l].inc_pitch = -32768;
             }
         if (fx_core) {
             memset(fx_l, 0, sizeof fx_l);
             memset(fx_r, 0, sizeof fx_r);
+            rv.scale_c = -1;
         }
     }
-    an_cache_fill();                             /* (a wavetable missed this block, copied in now: no core rendering) */
+    if (run_fx) {                                 /* joined: delay can also have written into fx_rv */
+        memset(fx_rv, 0, sizeof fx_rv);
+        memset(fx_dl, 0, sizeof fx_dl);
+        fx_dirty = FX_RETURNS;
+    }
+    {   /* commit ANIMA wavetable cache hits & copy at most one missed table (CPU0 only: race-free) */
+        uint32_t hits = 0, wish = 0;
+        for (k = 0; k < NVOICE; k++)
+            if (vr_lay[k] != 0xFFu && vox[k].eng == ENG_ANIMA) {
+                hits |= vmem[k].an.cache_hits;
+                if (!wish && vmem[k].an.cache_wish)
+                    wish = vmem[k].an.cache_wish;
+            }
+        an_cache_commit(hits, wish);
+    }
 }
 
-#if defined(FELUCCA_UAC) && FELUCCA_UAC && UAC_NBLK > 2u
-static int32_t usb_trk[NLAYER][CTL];             /* (USB audio: each track's block, mono, after its level) */
-#endif
-static void layer_block(uint32_t l, int32_t *mixl, int32_t *mixr, int32_t *rvin, int32_t *dlin)
+/* per-block scratch for the 3-stage layer pipeline (lives on mix_block's stack: zero .bss / .pool cost;
+ * reuses or_buf[l] after blk_render joins, eliminating organism memcpy and usb_trk[6][32] (-768 B .bss)) */
+typedef struct {
+    int32_t pl1[NLAYER], pr1[NLAYER], sd1[NLAYER], dd1[NLAYER];
+    int32_t m_gr[NLAYER];
+    uint32_t vticks[NLAYER], dticks[NLAYER];
+    uint8_t run[NLAYER], any[NLAYER], core[NLAYER];
+} lay_stage_t;
+
+static void voice_tail_watch(voice_t *v, uint32_t bp)
 {
+    if (bp > v->pk)
+        v->pk = bp;
+    v->lvl = bp;
+    if (!v->gate && v->pk) {
+        v->quiet = (uint16_t)(bp < v->pk >> TAIL_FLOOR ? v->quiet + 1u : 0u);
+        if (bp > v->wmax)
+            v->wmax = bp;
+        if (++v->rt >= TAIL_STRETCH) {    /* (a stretch done: fallen at least 1.5 dB since the one before?) */
+            int stuck = v->rmax && (uint64_t)v->wmax * 100u > (uint64_t)v->rmax * 84u;
+            v->rmax = v->wmax;
+            v->wmax = 0;
+            v->rt = 0;
+            if (stuck || ++v->nst >= TAIL_MAX)
+                v->quiet = TAIL_QUIET;
+        }
+        if (v->quiet >= TAIL_QUIET) {
+            v->fade = (uint8_t)TAIL_FADE;
+            v->fade_n = (uint8_t)TAIL_FADE;
+        }
+    }
+}
+
+/* Stage 1 (CPU0): sum layer l's voices/organism into or_buf[l], run track envelope, fades, xfade & tail watch */
+static void layer_voices(uint32_t l, lay_stage_t *ls)
+{
+    uint32_t c0 = COST_NOW();
     layer_t *y = &lay[l];
-    int32_t buf[CTL], *vb, pk = 0;
+    int32_t *buf = or_buf[l], *vb;
     uint32_t i, k, any = 0;
-    for (i = 0; i < CTL; i++)
-        buf[i] = 0;
     org_cost[l] = 0;
-    if (y->engine == ENG_CAL || y->engine == ENG_RUS) {   /* the organism: one for the layer */
+    if (y->engine == ENG_CAL || y->engine == ENG_RUS) {   /* the organism: already rendered directly into or_buf[l] */
         uint32_t live = or_live[l];
-        memcpy(buf, or_buf[l], sizeof buf);
         if (org_defer[l] && (!lay_env_on[l] || org_est[l] == AE_DONE)) {   /* (released: the note kept, let go) */
             if (y->engine == ENG_CAL) {
                 cal_note_off(&cal_rt[l], org_defer[l] - 1u, org_dsrc[l]);
@@ -2035,7 +2237,7 @@ static void layer_block(uint32_t l, int32_t *mixl, int32_t *mixr, int32_t *rvin,
         if (live && lay_env_on[l] && org_est[l]) {   /* the track's own envelope over the organism */
             int32_t e0 = org_elv[l];
             if (org_est[l] == AE_DONE)
-                memset(buf, 0, sizeof buf);
+                memset(buf, 0, CTL * sizeof buf[0]);
             else {
                 env_step(&org_est[l], &org_elv[l], l);
                 env_apply(buf, e0, org_elv[l]);
@@ -2092,73 +2294,110 @@ static void layer_block(uint32_t l, int32_t *mixl, int32_t *mixr, int32_t *rvin,
                 v->fade = v->fade_n = 0;
             continue;
         }
-        any = 1;
-        if (v->vel && v->vel < 127u) {             /* (a softer note: the balls') */
-            int32_t vg = v->vel * 258;
-            for (i = 0; i < CTL; i++)
-                vb[i] = mulq15(vb[i], vg);
-        }
-        if (!v->fade && !v->pend) {               /* a voice let go must end: far under its loudest, or no longer falling */
-            uint32_t bp = 0;
-            for (i = 0; i < CTL; i++) {
-                uint32_t a = (uint32_t)(vb[i] < 0 ? -vb[i] : vb[i]);
-                bp = a > bp ? a : bp;
-            }
-            if (bp > v->pk)
-                v->pk = bp;
-            v->lvl = bp;
-            if (!v->gate && v->pk) {
-                v->quiet = (uint16_t)(bp < v->pk >> TAIL_FLOOR ? v->quiet + 1u : 0u);
-                if (bp > v->wmax)
-                    v->wmax = bp;
-                if (++v->rt >= TAIL_STRETCH) {    /* (a stretch done: fallen at least 1.5 dB since the one before?) */
-                    int stuck = v->rmax && (uint64_t)v->wmax * 100u > (uint64_t)v->rmax * 84u;
-                    v->rmax = v->wmax;
-                    v->wmax = 0;
-                    v->rt = 0;
-                    if (stuck || ++v->nst >= TAIL_MAX)
-                        v->quiet = TAIL_QUIET;
+        {   /* fused single pass: optional velocity scale, peak watch, and fade/accumulate into or_buf[l] */
+            int32_t vg = (v->vel && v->vel < 127u) ? v->vel * 258 : 0;
+            uint32_t fade = v->fade, bp = 0;
+            int watch = !fade && !v->pend;
+            if (watch && !v->gate && v->pk && (v->quiet + 1u >= TAIL_QUIET || v->rt + 1u >= TAIL_STRETCH)) {
+                for (i = 0; i < CTL; i++) {
+                    int32_t s = vg ? mulq15(vb[i], vg) : vb[i];
+                    uint32_t a = (uint32_t)(s < 0 ? -s : s);
+                    if (a > bp)
+                        bp = a;
                 }
-                if (v->quiet >= TAIL_QUIET) {
-                    v->fade = (uint8_t)TAIL_FADE;
-                    v->fade_n = (uint8_t)TAIL_FADE;
+                voice_tail_watch(v, bp);
+                fade = v->fade;
+                watch = 0;
+            }
+            if (fade) {
+                uint32_t fn = v->fade_n ? v->fade_n : FADE;
+                int32_t g0 = (int32_t)(fade * (uint32_t)Q15 / fn), g1 = (int32_t)((fade - 1u) * (uint32_t)Q15 / fn);
+                int32_t dg = g1 - g0;
+                if (!any) {
+                    for (i = 0; i < CTL; i++) {
+                        int32_t s = vg ? mulq15(vb[i], vg) : vb[i];
+                        buf[i] = mulq15(s, g0 + ((dg * (int32_t)i) >> 5));
+                    }
+                } else {
+                    for (i = 0; i < CTL; i++) {
+                        int32_t s = vg ? mulq15(vb[i], vg) : vb[i];
+                        buf[i] += mulq15(s, g0 + ((dg * (int32_t)i) >> 5));
+                    }
                 }
+                v->fade = (uint8_t)(fade - 1u);
+                if (fade == 1u) {
+                    if (v->pend)
+                        voice_take(k);
+                    else
+                        voice_silence(k);
+                }
+            } else {
+                if (!any) {
+                    for (i = 0; i < CTL; i++) {
+                        int32_t s = vg ? mulq15(vb[i], vg) : vb[i];
+                        if (watch) {
+                            uint32_t a = (uint32_t)(s < 0 ? -s : s);
+                            if (a > bp)
+                                bp = a;
+                        }
+                        buf[i] = s;
+                    }
+                } else {
+                    for (i = 0; i < CTL; i++) {
+                        int32_t s = vg ? mulq15(vb[i], vg) : vb[i];
+                        if (watch) {
+                            uint32_t a = (uint32_t)(s < 0 ? -s : s);
+                            if (a > bp)
+                                bp = a;
+                        }
+                        buf[i] += s;
+                    }
+                }
+                if (watch)
+                    voice_tail_watch(v, bp);
             }
+            any = 1;
         }
-        if (v->fade) {
-            uint32_t fn = v->fade_n ? v->fade_n : FADE;
-            int32_t g0 = (int32_t)(v->fade * (uint32_t)Q15 / fn), g1 = (int32_t)((v->fade - 1u) * (uint32_t)Q15 / fn);
-            for (i = 0; i < CTL; i++)
-                buf[i] += mulq15(vb[i], g0 + (((g1 - g0) * (int32_t)i) >> 5));
-            if (--v->fade == 0) {
-                if (v->pend)
-                    voice_take(k);
-                else
-                    voice_silence(k);
-            }
-        } else
-            for (i = 0; i < CTL; i++)
-                buf[i] += vb[i];
     }
     if (y->xfade) {
-        int32_t g0 = (int32_t)(y->xfade * (uint32_t)Q15 / FADE), g1 = (int32_t)((y->xfade - 1u) * (uint32_t)Q15 / FADE);
-        for (i = 0; i < CTL; i++)
-            buf[i] = mulq15(buf[i], g0 + (((g1 - g0) * (int32_t)i) >> 5));
+        if (any) {
+            int32_t g0 = (int32_t)(y->xfade * (uint32_t)Q15 / FADE), g1 = (int32_t)((y->xfade - 1u) * (uint32_t)Q15 / FADE);
+            for (i = 0; i < CTL; i++)
+                buf[i] = mulq15(buf[i], g0 + (((g1 - g0) * (int32_t)i) >> 5));
+        }
         if (--y->xfade == 0 || !any) {
             y->xfade = 0;
             change_apply(l);
         }
     }
-    int32_t m_gr = mod_val(l, MD_GR, lay_gr[l], -FLT_MAX, FLT_MAX);   /* (the knobs as the modulation moves them) */
-    if (!any && !(gran[l].tail && (m_gr || gran[l].amt))) {   /* (grains ring on a while after the voices) */
+    ls->m_gr[l] = mod_val(l, MD_GR, lay_gr[l], -FLT_MAX, FLT_MAX);   /* (the knobs as the modulation moves them) */
+    ls->any[l] = (uint8_t)any;
+    if (!any && !(gran[l].tail && (ls->m_gr[l] || gran[l].amt))) {   /* (grains ring on a while after the voices) */
         y->meter -= y->meter >> 4;
         y->g = lay_gain[l];
         y->pl = lay_pl[l];
         y->pr = lay_pr[l];
         y->sd = lay_send[l];
         y->dsd = lay_dsend[l];
+        ls->run[l] = 0;
+        ls->dticks[l] = 0;
+        ls->vticks[l] = COST_NOW() - c0;
+        lb_ticks[l] = ls->vticks[l];
         return;
     }
+    if (!any)                                    /* (granulator tail only, no voice wrote buf: zero before DSP) */
+        for (i = 0; i < CTL; i++)
+            buf[i] = 0;
+    ls->run[l] = 1;
+    ls->vticks[l] = COST_NOW() - c0;
+}
+
+/* Stage 2 (CPU0 or CPU1 in parallel): per-track DJ filter, granulator, crush, limiter, distortion, level & meter */
+static void layer_dsp(uint32_t l, lay_stage_t *ls)
+{
+    uint32_t c0 = COST_NOW(), i;
+    layer_t *y = &lay[l];
+    int32_t *buf = or_buf[l], pk;
     {   /* the DJ filter */
         int32_t v = mod_val(l, MD_FLT, lay_flt[l], -FLT_MAX, FLT_MAX), a = v < 0 ? -v : v;
         int32_t amt1 = a >= 4 ? Q15 : a * (Q15 / 4);
@@ -2167,32 +2406,43 @@ static void layer_block(uint32_t l, int32_t *mixl, int32_t *mixr, int32_t *rvin,
             y->f_hp = (uint8_t)(v > 0);
         if (amt1 || y->f_amt) {
             svf_c c;
+            svf_t flt = y->flt;
+            int ftype = y->f_hp ? 3 : 1;
             int32_t a0 = y->f_amt, da = (amt1 - a0) / CTL;
-            if (!y->f_amt) {                      /* coming in: from where the knob is */
+            if (!a0) {                      /* coming in: from where the knob is */
                 y->f_oct = flt_oct(v ? v : (y->f_hp ? 1 : -1));
                 y->f_q = q1;
-                y->flt.ic1 = y->flt.ic2 = 0;
+                flt.ic1 = flt.ic2 = 0;
             }
             if (v)
                 y->f_oct += (flt_oct(v) - y->f_oct) >> 2;   /* (glides: a knob's click is a step) */
             y->f_q += (q1 - y->f_q) >> 2;
-            svf_coef(&c, (int32_t)exp2_q16(y->f_oct - (16 << 16)), y->f_q);   /* 2^oct Hz */
-            for (i = 0; i < CTL; i++) {
-                int32_t f = svf_run(&y->flt, &c, buf[i], y->f_hp ? 3 : 1);
-                a0 += da;
-                buf[i] += mulq15(f - buf[i], a0);
+            if (y->f_oct != y->f_oct_c || (uint32_t)y->f_q != y->f_q_c) {
+                svf_coef(&y->f_c, (int32_t)exp2_q16(y->f_oct - (16 << 16)), y->f_q);   /* 2^oct Hz */
+                y->f_oct_c = y->f_oct;
+                y->f_q_c = (uint16_t)y->f_q;
             }
+            c = y->f_c;
+            if (a0 == Q15 && amt1 == Q15) {
+                for (i = 0; i < CTL; i++)
+                    buf[i] = svf_run(&flt, &c, buf[i], ftype);
+            } else {
+                for (i = 0; i < CTL; i++) {
+                    int32_t f = svf_run(&flt, &c, buf[i], ftype);
+                    a0 += da;
+                    buf[i] += mulq15(f - buf[i], a0);
+                }
+            }
+            y->flt = flt;
             y->f_amt = amt1;
         }
     }
-    gran_block(l, buf, CTL, m_gr, (int)any);             /* the granulator */
+    gran_block(l, buf, CTL, ls->m_gr[l], (int)ls->any[l]);             /* the granulator */
     crush_block(y, buf, CTL, mod_val(l, MD_CR, lay_cr[l], -FLT_MAX, FLT_MAX));   /* the crush */
-    for (i = 0; i < CTL; i++)
-        buf[i] = mulq12(buf[i], LAYER_GAIN);
-    lim_block(&y->lim_env, &y->lim_g, buf, CTL);
-    dist_block(&dist[l], buf, CTL, mod_val(l, MD_DIST, lay_dist[l], 0, 100));   /* the distortion (before the level, sends) */
-    {   /* the layer's level, then its pan, gliding from the last block's to the knobs' */
+    {   /* the layer's level, gliding from the last block's to the knob's; pan/send targets prepared for Stage 3 */
+        int32_t want = mod_val(l, MD_DIST, lay_dist[l], 0, 100);
         int32_t g1 = lay_gain[l], pl1 = lay_pl[l], pr1 = lay_pr[l], sd1 = lay_send[l], dd1 = lay_dsend[l];
+        int32_t dg, g = y->g;
         if (mst[l].off[MD_LVL]) {                 /* (the modulation's level: 1.5 dB a step, as the knob's) */
             int32_t lv = mod_val(l, MD_LVL, lay_lvl[l], 0, LEVEL_MAX);
             g1 = lv <= 0 ? 0 : (int32_t)(exp2_q16((lv - LEVEL_UNITY) * 16328) >> 2);
@@ -2209,34 +2459,74 @@ static void layer_block(uint32_t l, int32_t *mixl, int32_t *mixr, int32_t *rvin,
             sd1 = clampi(sd1 + mst[l].off[MD_RV] * 327, 0, 32767);
         if (mst[l].off[MD_DL])
             dd1 = clampi(dd1 + mst[l].off[MD_DL] * 327, 0, 32767);
-        int32_t dg = (g1 - y->g) / CTL, dl = (pl1 - y->pl) / CTL, dr = (pr1 - y->pr) / CTL, ds = (sd1 - y->sd) / CTL;
-        int32_t dds = (dd1 - y->dsd) / CTL, g = y->g, pl = y->pl, pr = y->pr, sd = y->sd, dsd = y->dsd;
-        for (i = 0; i < CTL; i++) {
-            int32_t x, a;
-            g += dg;
-            pl += dl;
-            pr += dr;
-            sd += ds;
-            dsd += dds;
-            x = (int32_t)(((int64_t)buf[i] * g) >> 14);
-            a = absi(x);
-            if (a > pk)
-                pk = a;
-#if defined(FELUCCA_UAC) && FELUCCA_UAC && UAC_NBLK > 2u
-            usb_trk[l][i] = x;                    /* (USB audio: the track alone, mono) */
-#endif
-            mixl[i] += mulq15(x, pl);
-            mixr[i] += mulq15(x, pr);
-            rvin[i] += mulq15(x, sd);
-            dlin[i] += mulq15(x, dsd);
-        }
+        ls->pl1[l] = pl1;
+        ls->pr1[l] = pr1;
+        ls->sd1[l] = sd1;
+        ls->dd1[l] = dd1;
+        dg = (g1 - g) / CTL;
+        pk = layer_level(y, &dist[l], buf, want, g, dg);
         y->g = g1;
-        y->pl = pl1;
-        y->pr = pr1;
-        y->sd = sd1;
-        y->dsd = dd1;
     }
     y->meter = pk > y->meter ? pk : y->meter - (y->meter >> 5);
+    ls->dticks[l] = COST_NOW() - c0;
+}
+
+static void lay_job(void *ctx)                   /* CPU1's share of the tracks' effects */
+{
+    lay_stage_t *ls = (lay_stage_t *)ctx;
+    uint32_t l;
+    for (l = 0; l < NLAYER; l++)
+        if (ls->core[l])
+            layer_dsp(l, ls);
+}
+
+/* Stage 3 (CPU0): pan & reverb/delay send accumulation in deterministic layer order */
+static void layer_mix(uint32_t l, const lay_stage_t *ls, int32_t *mixl, int32_t *mixr, int32_t *rvin, int32_t *dlin)
+{
+    layer_t *y = &lay[l];
+    const int32_t *buf = or_buf[l];
+    int32_t pl1 = ls->pl1[l], pr1 = ls->pr1[l], sd1 = ls->sd1[l], dd1 = ls->dd1[l];
+    int32_t dl, dr, ds, dds;
+    int32_t pl = y->pl, pr = y->pr, sd = y->sd, dsd = y->dsd;
+    int do_rv = (sd | sd1) != 0, do_dl = (dsd | dd1) != 0;
+    uint32_t i;
+    if (do_rv || do_dl)
+        fx_dirty |= FX_SENDS;                     /* consumed at the next blk_render, even for a fade to zero */
+    if (pl == pl1 && pr == pr1 && sd == sd1 && dsd == dd1) {
+        for (i = 0; i < CTL; i++) {
+            int32_t x = buf[i];
+            mixl[i] += mulq15(x, pl);
+            mixr[i] += mulq15(x, pr);
+            if (do_rv)
+                rvin[i] += mulq15(x, sd);
+            if (do_dl)
+                dlin[i] += mulq15(x, dsd);
+        }
+        return;
+    }
+    dl = (pl1 - pl) / CTL;
+    dr = (pr1 - pr) / CTL;
+    ds = (sd1 - sd) / CTL;
+    dds = (dd1 - dsd) / CTL;
+    for (i = 0; i < CTL; i++) {
+        int32_t x = buf[i];
+        pl += dl;
+        pr += dr;
+        mixl[i] += mulq15(x, pl);
+        mixr[i] += mulq15(x, pr);
+        if (do_rv) {
+            sd += ds;
+            rvin[i] += mulq15(x, sd);
+        }
+        if (do_dl) {
+            dsd += dds;
+            dlin[i] += mulq15(x, dsd);
+        }
+    }
+    y->pl = pl1;
+    y->pr = pr1;
+    y->sd = sd1;
+    y->dsd = dd1;
 }
 
 /* above half scale, a soft knee into a ceiling at full scale */
@@ -2336,7 +2626,8 @@ static int32_t usb_blk[UAC_NBLK * CTL];           /* (the block for USB audio: t
  * interleaved) */
 static void mix_block(int32_t *out)
 {
-    int32_t l_[CTL], r_[CTL], rvin[CTL], dlin[CTL], vv[CTL];
+    int32_t l_[CTL], r_[CTL], vv[CTL];
+    lay_stage_t ls;
     uint32_t i, l;
     int voice;
     uint32_t c0 = COST_NOW();
@@ -2351,39 +2642,99 @@ static void mix_block(int32_t *out)
     }
     blk_render();
     for (i = 0; i < CTL; i++)
-        l_[i] = r_[i] = rvin[i] = dlin[i] = 0;
-#if defined(FELUCCA_UAC) && FELUCCA_UAC && UAC_NBLK > 2u
-    memset(usb_trk, 0, sizeof usb_trk);           /* (a silent track: silence) */
-#endif
-    for (l = 0; l < NLAYER; l++) {
-        uint32_t c = COST_NOW();
-        layer_block(l, l_, r_, rvin, dlin);
-        lb_ticks[l] = COST_NOW() - c;
+        l_[i] = r_[i] = 0;
+    {   /* Stage 1: voice sums on CPU0; Stage 2: active tracks' DSP split across both cores; Stage 3: pan/send mix */
+        uint32_t nact = 0, j, s0 = 0, s1 = 0;
+        uint8_t ord[NLAYER];
+        int any1 = 0;
+        for (l = 0; l < NLAYER; l++) {
+            ls.core[l] = 0;
+            layer_voices(l, &ls);
+            if (ls.run[l]) {
+                uint32_t c = lb_ticks[l] ? lb_ticks[l] : 1u;
+                for (j = nact; j > 0u && (lb_ticks[ord[j - 1u]] ? lb_ticks[ord[j - 1u]] : 1u) < c; j--)
+                    ord[j] = ord[j - 1u];
+                ord[j] = (uint8_t)l;
+                nact++;
+            }
+        }
+        if (audio_worker_online && nact >= 2u) {
+            for (j = 0; j < nact; j++) {
+                uint32_t ll = ord[j], c = lb_ticks[ll] ? lb_ticks[ll] : 1u;
+                if (s1 <= s0) {                   /* (CPU1 has IRQs off: give it the heavier track) */
+                    ls.core[ll] = 1;
+                    s1 += c;
+                } else
+                    s0 += c;
+            }
+            any1 = audio_worker_submit(lay_job, &ls);
+            if (!any1)
+                memset(ls.core, 0, sizeof ls.core);
+        }
+        for (l = 0; l < NLAYER; l++)
+            if (ls.run[l] && !ls.core[l])
+                layer_dsp(l, &ls);
+        if (any1 && !audio_worker_join()) {
+            for (l = 0; l < NLAYER; l++)
+                if (ls.core[l]) {
+                    ls.run[l] = 0;                /* (drop partial DSP + stale pan/send targets; USB reads 0) */
+                    dist[l].amt_c = 0;
+                    lay[l].f_q_c = 0;
+                    lb_ticks[l] = ls.vticks[l];
+                }
+        }
+        for (l = 0; l < NLAYER; l++)
+            if (ls.run[l]) {
+                uint32_t cm = COST_NOW();
+                layer_mix(l, &ls, l_, r_, fx_rv, fx_dl);
+                lb_ticks[l] = ls.vticks[l] + ls.dticks[l] + (COST_NOW() - cm);
+            }
     }
     voice = vce.speaking || vce.dk || vo_r != vo_w;   /* (the SCREEN READER's voice, voice.c: nothing to say and
                                                    * the music not lowered -- off, or quiet -- nothing done) */
     if (voice)
         vo_block(vv, CTL);
-    for (i = 0; i < CTL; i++) {
-        l_[i] += fx_l[i];                         /* the delay's and the reverb's returns (on the last block's sends) */
-        r_[i] += fx_r[i];
+    {
 #if defined(FELUCCA_UAC) && FELUCCA_UAC
-        usb_blk[UAC_NBLK * i] = ceiling(l_[i]);
-        usb_blk[UAC_NBLK * i + 1u] = ceiling(r_[i]);
+        int uac_on = uac.feed != 0;
 #if UAC_NBLK > 2u
-        for (l = 0; l < NLAYER && l + 2u < UAC_NBLK; l++)
-            usb_blk[UAC_NBLK * i + 2u + l] = ceiling(usb_trk[l][i]);
+        int uac_trks = uac_on && uac_src != 0;
 #endif
+#else
+        int uac_on = 0;
 #endif
-        if (voice) {                              /* (the voice over the music, the music lower: not to USB) */
-            l_[i] = mulq15(l_[i], 32768 - vce.dk) + vv[i];
-            r_[i] = mulq15(r_[i], 32768 - vce.dk) + vv[i];
+        if (!uac_on && !voice) {
+            for (i = 0; i < CTL; i++) {
+                out[2u * i] = ceiling(mulq12(l_[i] + fx_l[i], master_q12));
+                out[2u * i + 1u] = ceiling(mulq12(r_[i] + fx_r[i], master_q12));
+            }
+        } else {
+            for (i = 0; i < CTL; i++) {
+                l_[i] += fx_l[i];                     /* the delay's and the reverb's returns (on the last block's sends) */
+                r_[i] += fx_r[i];
+#if defined(FELUCCA_UAC) && FELUCCA_UAC
+                if (uac_on) {
+#if UAC_NBLK > 2u
+                    if (uac_trks) {
+                        for (l = 0; l < NLAYER && l + 2u < UAC_NBLK; l++)
+                            usb_blk[UAC_NBLK * i + 2u + l] = ls.run[l] ? ceiling(or_buf[l][i]) : 0;
+                    } else
+#endif
+                    {
+                        usb_blk[UAC_NBLK * i] = ceiling(l_[i]);
+                        usb_blk[UAC_NBLK * i + 1u] = ceiling(r_[i]);
+                    }
+                }
+#endif
+                if (voice) {                          /* (the voice over the music, the music lower: not to USB) */
+                    l_[i] = mulq15(l_[i], 32768 - vce.dk) + vv[i];
+                    r_[i] = mulq15(r_[i], 32768 - vce.dk) + vv[i];
+                }
+                out[2u * i] = ceiling(mulq12(l_[i], master_q12));
+                out[2u * i + 1u] = ceiling(mulq12(r_[i], master_q12));
+            }
         }
-        out[2u * i] = ceiling(mulq12(l_[i], master_q12));
-        out[2u * i + 1u] = ceiling(mulq12(r_[i], master_q12));
     }
-    memcpy(fx_dl, dlin, sizeof fx_dl);            /* (this block's sends, for the effects next block) */
-    memcpy(fx_rv, rvin, sizeof fx_rv);
     blk_last = COST_NOW() - c0;
     an_cache_now = 0;
     blk_clock++;
@@ -2397,6 +2748,11 @@ static void layers_init(void)
 {
     uint32_t l, k;
     memset(vox, 0, sizeof vox);
+    memset(mst, 0, sizeof mst);
+    memset(vq, 0, sizeof vq);
+    memset(vo, 0, sizeof vo);
+    lv_busy = 0;
+    mst_dirty = 0;
 #ifndef HOST
     eng_cost[ENG_FM] = BLK_TICKS * 5u / 100u;     /* (first guesses, until they are measured) */
     eng_cost[ENG_ANIMA] = BLK_TICKS * 9u / 100u;
@@ -2420,6 +2776,7 @@ static void layers_init(void)
     }
     for (l = 0; l < NLAYER; l++) {
         lay[l].lim_g = Q15;
+        lay[l].f_q_c = 0;
         lay[l].engine = lay[l].want_engine = ENG_START[l];
         cal_init(&cal_rt[l], 0xC0u + l * 131u);
         rus_init(&rus_rt[l], 0x7A5u + l * 131u);
@@ -2427,6 +2784,8 @@ static void layers_init(void)
     rv_init();
     gran_init();
     dl_init();
+    fx_quiet = fx_dirty = 0;
+    dl_quiet = DL_QUIET_MAX;
     memset(fx_dl, 0, sizeof fx_dl);               /* (the effects' sends from the block before, and their returns) */
     memset(fx_rv, 0, sizeof fx_rv);
     memset(fx_l, 0, sizeof fx_l);

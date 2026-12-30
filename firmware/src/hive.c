@@ -95,19 +95,6 @@ AINL int32_t hv_blep(uint32_t ph, const hv_dt_t *s)
     }
     return 0;
 }
-/* wave w (0 sine, 1 triangle, 2 saw, 3 square) at phase ph, Q15 */
-AINL int32_t hv_wave(uint32_t w, uint32_t ph, const hv_dt_t *inc)
-{
-    if (w == 0u)
-        return sin_ph(ph);
-    if (w == 1u) {
-        int32_t q = (int32_t)(ph >> 16);                 /* Q16 of a cycle */
-        return q < Q16 / 2 ? 2 * q - Q15 : 3 * Q15 - 2 * q;
-    }
-    if (w == 2u)
-        return (int32_t)(ph >> 16) - Q15 - hv_blep(ph, inc);
-    return (ph < 0x80000000u ? Q15 - 1 : -Q15) + hv_blep(ph, inc) - hv_blep(ph + 0x80000000u, inc);
-}
 /* the place along the four waves: the two and their crossfade */
 static FAST void hv_morph(int32_t x, uint32_t *a, int32_t *f)
 {
@@ -117,8 +104,29 @@ static FAST void hv_morph(int32_t x, uint32_t *a, int32_t *f)
 }
 AINL int32_t hv_read(uint32_t a, int32_t f, uint32_t ph, const hv_dt_t *inc)
 {
-    int32_t s = hv_wave(a, ph, inc);
-    return f ? s + mulq15(hv_wave(a + 1u, ph, inc) - s, f) : s;
+    int32_t q = (int32_t)(ph >> 16);
+    int32_t tri = q < Q16 / 2 ? 2 * q - Q15 : 3 * Q15 - 2 * q;
+    int32_t s, t;
+    if (!a) {                                              /* sine -> triangle */
+        s = sin_ph(ph);
+        if (!f)
+            return s;
+        t = tri;
+    } else {
+        if (a == 1u && !f)
+            return tri;                                    /* no BLEP step prepared */
+        int32_t edge = hv_blep(ph, inc), saw = q - Q15 - edge;
+        if (a == 1u) {                                     /* triangle -> saw */
+            s = tri;
+            t = saw;
+        } else {                                           /* saw -> square: share the first edge */
+            if (!f)
+                return saw;
+            s = saw;
+            t = (ph < 0x80000000u ? Q15 - 1 : -Q15) + edge - hv_blep(ph + 0x80000000u, inc);
+        }
+    }
+    return s + mulq15(t - s, f);
 }
 static FAST uint32_t hv_inc(int32_t semi16)                  /* a pitch, semitones Q16 from MIDI 0: a phase step */
 {
@@ -192,8 +200,9 @@ static FAST int hv_render(hv_voice_t *v, const hv_design_t *d, int32_t *out, uin
                 mulq15(clampi(v->nlp[k] * 4, -Q15, Q15), d->nspan);
             p = clampi(p, 12 << 16, 126 << 16);
             inc[k] = hv_inc(p);
-            dts[k] = hv_dt_of(inc[k]);
             hv_morph((int32_t)d->wv[k] * 128, &wa[k], &wf[k]);
+            if (wa[k] >= 2u || (wa[k] == 1u && wf[k]))
+                dts[k] = hv_dt_of(inc[k]);
             g[k] = p > HV_TOP ? 0 : mulq15(mulq15(d->amp[k], Q15 - mulq15(shim, (Q15 - sin_ph(v->lph[d->lk[k] & 3u] + ph + 0x40000000u)) / 2)),
                                            k == 6u ? gm : gs);
         }
@@ -265,31 +274,57 @@ static FAST int hv_render(hv_voice_t *v, const hv_design_t *d, int32_t *out, uin
             else
                 v->ph[k] += inc[k] * n;                    /* (kept turning, unheard: no jump when it comes back) */
         }
-        for (i = 0; i < n; i++) {
-            int32_t x = 0, o0 = 0, o = 0;
-            for (j = 0; j < na; j++) {                    /* (the seventh, the main, last) */
-                k = idx[j];
-                v->ph[k] += inc[k];
-                o = hv_read(wa[k], wf[k], v->ph[k], &dts[k]);
-                if (!k)
-                    o0 = o;
-                x += mulq15(o, g[k]);
+        int32_t acc[CTL];
+        int32_t ring = d->ring, drv = d->drive, dout = d->out;
+        for (i = 0; i < n; i++)
+            acc[i] = 0;
+        for (j = 0; j < na; j++) {                        /* oscillator-outer: ph & wave stay in registers */
+            uint32_t ph, ik, wa_k;
+            int32_t wf_k, gk;
+            const hv_dt_t *dt_p;
+            k = idx[j];
+            ph = v->ph[k];
+            ik = inc[k];
+            wa_k = wa[k];
+            wf_k = wf[k];
+            gk = g[k];
+            dt_p = &dts[k];
+            for (i = 0; i < n; i++) {
+                int32_t o;
+                ph += ik;
+                o = hv_read(wa_k, wf_k, ph, dt_p);
+                if (ring) {
+                    if (!k)
+                        out[i] = o;                       /* (borrow out[] for osc 0: zero extra stack on CPU1) */
+                    if (j + 1u == na)
+                        acc[i] += mulq15(mulq15(out[i], o), ring);
+                }
+                acc[i] += mulq15(o, gk);
             }
-            if (d->ring)
-                x += mulq15(mulq15(o0, o), d->ring);
-            if (nz)
-                x += mulq15(rnd_bi(&v->rn), nz) / 2;
-            x = svf_run(&v->f1, &fc, x, type);
-            if (type == 2)                                /* (band-pass: its peak at unity, not at Q) */
-                x = mulr24(fc.k, x);
-            x = svf_run(&v->f2, &fc, x, type);
-            if (type == 2)
-                x = mulr24(fc.k, x);
-            x = tanh_q15((int32_t)(((int64_t)x * d->drive) >> 12));
-            l0 += dl;
-            x = (int32_t)(((int64_t)x * (l0 >> 9)) >> 15);
-            x = (int32_t)(((int64_t)x * d->out) >> 12);
-            out[i] = x;
+            v->ph[k] = ph;
+        }
+        {
+            svf_t f1 = v->f1, f2 = v->f2;
+            rnd_t rn = v->rn;
+            for (i = 0; i < n; i++) {
+                int32_t x = acc[i];
+                if (nz)
+                    x += mulq15(rnd_bi(&rn), nz) / 2;
+                x = svf_run(&f1, &fc, x, type);
+                if (type == 2)                            /* (band-pass: its peak at unity, not at Q) */
+                    x = mulr24(fc.k, x);
+                x = svf_run(&f2, &fc, x, type);
+                if (type == 2)
+                    x = mulr24(fc.k, x);
+                x = tanh_q15((int32_t)(((int64_t)x * drv) >> 12));
+                l0 += dl;
+                x = (int32_t)(((int64_t)x * (l0 >> 9)) >> 15);
+                x = (int32_t)(((int64_t)x * dout) >> 12);
+                out[i] = x;
+            }
+            v->f1 = f1;
+            v->f2 = f2;
+            v->rn = rn;
         }
     }
     if (!v->stage && !v->hold)

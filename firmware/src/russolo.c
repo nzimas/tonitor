@@ -184,29 +184,32 @@ static void rus_note_off(rus_t *c, uint32_t note)
 }
 static void rus_release(rus_t *c) { c->nheld = 0; }
 
+/* block-constant parameters hoisted out of rus_step() */
+typedef struct {
+    uint32_t inc[3];
+    uint32_t clk;
+    int32_t aux;
+} rus_blk_t;
+
 /* one of its own samples (10-bit) */
-static int32_t rus_step(rus_t *c, const rus_design_t *d, int32_t p1, int32_t p2, int32_t chaos)
+static int32_t rus_step(rus_t *c, const rus_design_t *d, const rus_blk_t *blk, int32_t p1, int32_t p2, int32_t chaos)
 {
     uint32_t inc = c->inc;
     switch (d->kind) {
     case RK_HOLD: {                                       /* sample-and-hold: the key's rate x 1/4 .. 4 */
-        uint32_t r = (uint32_t)(((uint64_t)inc * (uint32_t)exp2_q16(mulq15(p1, R16(4.0)) - R16(2.0))) >> 16);
-        int32_t prob = rus_lerp(LV(0.05), Q15, p2);
-        if (chaos < Q15)
-            prob = mulq15(prob, chaos) + LV(0.05);         /* (CHAOS down: it changes less often) */
+        uint32_t r = blk->inc[0];
         c->ph[0] += r;
-        if (c->ph[0] < r && rnd_q15(&c->r) < prob)
+        if (c->ph[0] < r && rnd_q15(&c->r) < blk->aux)
             c->y = rus_noise(&c->r);
         return c->y;
     }
     case RK_DUST: {                                       /* clicks through a low-pass on the key x 1 .. 16 */
         int32_t x = 0;
-        if (c->trig || rus_chance(c, rus_lerp(8 * 256, 900 * 256, mulq15(p2, p2)), chaos)) {
+        if (c->trig || rus_chance(c, (int32_t)blk->clk, chaos)) {
             c->trig = 0;
             x = rus_noise(&c->r);
         }
-        int32_t a = clampi((int32_t)(((uint64_t)inc * (uint32_t)exp2_q16(mulq15(p1, R16(4.0)))) >> 30), 200, Q15);
-        c->lp += mulq15(x - c->lp, a);
+        c->lp += mulq15(x - c->lp, blk->aux);
         return c->lp * 3;
     }
     case RK_GATES: {                                      /* noise through two triangles' gates, one wandering */
@@ -230,7 +233,7 @@ static int32_t rus_step(rus_t *c, const rus_design_t *d, int32_t p1, int32_t p2,
         }
         c->ph[1] += c->clk[0];
         c->a -= c->a >> 7;
-        return mulq15(rus_tri(c->ph[1]), c->a << 5) + mulq15(rus_noise(&c->r), mulq15(p1, LV(0.25)));
+        return mulq15(rus_tri(c->ph[1]), c->a * 32) + mulq15(rus_noise(&c->r), mulq15(p1, LV(0.25)));
     }
     case RK_NOR: case RK_XOR: case RK_RING: {             /* two oscillators, combined */
         uint32_t i2 = (uint32_t)(((uint64_t)inc * (uint32_t)(R16(1.0) + mulq15(p1, R16(3.0)))) >> 16);
@@ -359,14 +362,13 @@ static int32_t rus_step(rus_t *c, const rus_design_t *d, int32_t p1, int32_t p2,
         return (rus_tri(c->ph[0]) * (c->a >> 6)) >> 9;
     }
     default: {                                            /* RK_CHORD: triangles on the key, beating, swelling */
-        static const int8_t CH[4][3] = {{0, 3, 7}, {0, 4, 7}, {0, 7, 12}, {0, 5, 7}};
         uint32_t k;
         int32_t s = 0;
         for (k = 0; k < 3u; k++) {
-            c->ph[k] += (uint32_t)(((uint64_t)inc * exp2_q16(CH[d->chord & 3u][k] * (R16(1.0) / 12) + (int32_t)k * 40)) >> 16);
+            c->ph[k] += blk->inc[k];
             s += rus_tri(c->ph[k]);
         }
-        c->clk[0] += rus_hz(rus_lerp(26, 6 * 256, p2));
+        c->clk[0] += blk->clk;
         return mulq15(s / 3, Q15 - mulq15(p1, (rus_tri(c->clk[0]) + 512) << 5));
     }
     }
@@ -396,26 +398,80 @@ static int rus_render(rus_t *c, const rus_design_t *d, int32_t *out)
     if (absi(e1 - e_t) < 32 << 8)
         e1 = e_t;
     de = (e1 - c->env) / (int32_t)CTL;
-    for (i = 0; i < CTL; i++) {
-        int32_t y;
-        if (++c->sub >= RUS_SUB) {                       /* its own sample (it goes on, held or not) */
-            int32_t x = clampi(rus_step(c, d, p1, p2, chaos), -512, 511);
-            c->sub = 0;
-            if (c->stutter)                              /* CHAOS above the middle: now and then a stutter */
-                c->stutter--;
-            else if (c->hold_left)                       /* CRUSH: the output held, the engine running on */
-                c->hold_left--;
-            else {
-                int32_t m = (int32_t)(0x3FFu >> (10 - bits)) << (10 - bits);
-                if (chaos > Q15 / 2 && rus_chance(c, mulq15(chaos - Q15 / 2, 8 * 256), Q15))
-                    c->stutter = (uint32_t)rnd_in(&c->r, 150, 2500);
-                c->last = (int32_t)((uint32_t)(x + 512) & (uint32_t)m) - 512;   /* (the bits kept) */
-                c->hold_left = (uint8_t)(hold - 1);
+    {
+        rus_blk_t blk;
+        int32_t env = c->env, last = c->last, dout = d->out;
+        uint32_t sub = c->sub, stutter = c->stutter;
+        uint32_t mask = (0x3FFu >> (10 - bits)) << (10 - bits);
+        uint32_t stut_p20 = chaos > Q15 / 2 ? ((uint32_t)mulq15(chaos - Q15 / 2, 8 * 256) * 285u >> 10) : 0u;
+        uint8_t hold_left = c->hold_left, hold_m1 = (uint8_t)(hold - 1);
+        if (d->kind == RK_HOLD) {
+            int32_t prob = rus_lerp(LV(0.05), Q15, p2);
+            if (chaos < Q15)
+                prob = mulq15(prob, chaos) + LV(0.05);   /* (CHAOS down: it changes less often) */
+            blk.inc[0] = (uint32_t)(((uint64_t)c->inc * (uint32_t)exp2_q16(mulq15(p1, R16(4.0)) - R16(2.0))) >> 16);
+            blk.aux = prob;
+        } else if (d->kind == RK_DUST) {
+            blk.clk = (uint32_t)rus_lerp(8 * 256, 900 * 256, mulq15(p2, p2));
+            blk.aux = clampi((int32_t)(((uint64_t)c->inc * (uint32_t)exp2_q16(mulq15(p1, R16(4.0)))) >> 30), 200, Q15);
+        } else if (d->kind == RK_CHORD) {
+            static const int8_t CH[4][3] = {{0, 3, 7}, {0, 4, 7}, {0, 7, 12}, {0, 5, 7}};
+            uint32_t j;
+            for (j = 0; j < 3u; j++)
+                blk.inc[j] = (uint32_t)(((uint64_t)c->inc * exp2_q16(CH[d->chord & 3u][j] * (R16(1.0) / 12) + (int32_t)j * 40)) >> 16);
+            blk.clk = rus_hz(rus_lerp(26, 6 * 256, p2));
+        }
+        if (!de) {
+            int32_t env8 = env >> 8;
+            int32_t cur = mulq12(mulq15(last * 64, env8), dout);
+            for (i = 0; i < CTL; i++) {
+                if (++sub >= RUS_SUB) {                  /* its own sample (it goes on, held or not) */
+                    int32_t x = clampi(rus_step(c, d, &blk, p1, p2, chaos), -512, 511);
+                    sub = 0;
+                    if (stutter)                         /* CHAOS above the middle: now and then a stutter */
+                        stutter--;
+                    else if (hold_left)                  /* CRUSH: the output held, the engine running on */
+                        hold_left--;
+                    else {
+                        int32_t nl;
+                        if (chaos > Q15 / 2 && (rnd_next(&c->r) & 0xFFFFFu) < stut_p20)
+                            stutter = (uint32_t)rnd_in(&c->r, 150, 2500);
+                        nl = (int32_t)((uint32_t)(x + 512) & mask) - 512;   /* (the bits kept) */
+                        if (nl != last) {
+                            last = nl;
+                            cur = mulq12(mulq15(last * 64, env8), dout);
+                        }
+                        hold_left = hold_m1;
+                    }
+                }
+                out[i] = cur;
+            }
+        } else {
+            for (i = 0; i < CTL; i++) {
+                int32_t y;
+                if (++sub >= RUS_SUB) {                  /* its own sample (it goes on, held or not) */
+                    int32_t x = clampi(rus_step(c, d, &blk, p1, p2, chaos), -512, 511);
+                    sub = 0;
+                    if (stutter)                         /* CHAOS above the middle: now and then a stutter */
+                        stutter--;
+                    else if (hold_left)                  /* CRUSH: the output held, the engine running on */
+                        hold_left--;
+                    else {
+                        if (chaos > Q15 / 2 && (rnd_next(&c->r) & 0xFFFFFu) < stut_p20)
+                            stutter = (uint32_t)rnd_in(&c->r, 150, 2500);
+                        last = (int32_t)((uint32_t)(x + 512) & mask) - 512;   /* (the bits kept) */
+                        hold_left = hold_m1;
+                    }
+                }
+                env += de;
+                y = mulq15(last * 64, env >> 8);
+                out[i] = mulq12(y, dout);
             }
         }
-        c->env += de;
-        y = mulq15(c->last << 6, c->env >> 8);
-        out[i] = mulq12(y, d->out);
+        c->sub = (uint8_t)sub;
+        c->stutter = stutter;
+        c->hold_left = hold_left;
+        c->last = last;
     }
     c->env = e1;
     if (!c->nheld && !e1) {

@@ -169,7 +169,7 @@ static void fm_env_adsr(const fm_patch_t *pt, int32_t *a)
         }
     op = p + best * FP_OP;
     ol = fm6_scaleout(op[FP_OL]) + fm6_scale_level(note, op);
-    ol = ((ol > 127 ? 127 : ol) << 5) + fm6_scale_vel(FM_VEL, op[FP_KVS]);
+    ol = (ol > 127 ? 127 : ol) * 32 + fm6_scale_vel(FM_VEL, op[FP_KVS]);
     fm6_env_init(&e, op, ol < 0 ? 0 : ol, fm6_scale_rate(note, op[FP_RS]));
     for (n = 0; e.ix == 0u && n < 14000u; n++)   /* (blocks: 0.7256 ms each) */
         peak = maxi(peak, fm6_env_get_fp(&e, op));
@@ -225,35 +225,46 @@ AINL int32_t fm_op_ratio100(const uint8_t *op)
 /* the macros as the core takes them: a pitch and a level offset an operator, the feedback, the LFO's depths */
 static FAST void fm_macros(const fm_patch_t *pt, const int8_t *mac, int32_t *dt, int32_t *lvl, int32_t *fb, uint32_t *lfoq8)
 {
-    const uint8_t *p = pt->p;
-    uint32_t car = fm_carriers_of(p), k, lo = 6, ci = 0, mi = 0;
-    int32_t r[6], rmin = 0x7FFFFFFF, rmax = 0;
-    for (k = 0; k < 6u; k++) {                           /* (k: the sixth operator first, as the patch lays them) */
-        r[k] = fm_op_ratio100(p + k * FP_OP);
-        if ((car >> k) & 1u) {
-            if (r[k] < rmin)
-                rmin = r[k], lo = k;
-            if (r[k] > rmax)
-                rmax = r[k];
+    int32_t m0 = mac[0], m1 = mac[1];
+    if (m0 || m1) {
+        const uint8_t *p = pt->p;
+        uint32_t car = fm_carriers_of(p), k, lo = 6, ci = 0, mi = 0;
+        int32_t r[6], rmin = 0x7FFFFFFF, rmax = 0;
+        int skew = fm_skews(pt->family);
+        for (k = 0; k < 6u; k++) {                       /* (k: the sixth operator first, as the patch lays them) */
+            if ((car >> k) & 1u) {
+                r[k] = fm_op_ratio100(p + k * FP_OP);
+                if (r[k] < rmin)
+                    rmin = r[k], lo = k;
+                if (r[k] > rmax)
+                    rmax = r[k];
+            }
+        }
+        for (k = 0; k < 6u; k++) {
+            int carrier = (int)((car >> k) & 1u);
+            /* BRIGHTNESS: +-36 output-level steps (about +-27 dB) on the modulators; the carriers tilted by +-16 */
+            if (m0) {
+                if (!carrier)
+                    lvl[k] = m0 * 1179648;
+                else if (rmax > rmin)
+                    lvl[k] = m0 * ((r[k] - rmin) * 128 / (rmax - rmin) - 64) * 8192;
+            }
+            if (m1) {
+                if (skew) {                              /* INHARMONIC: up to 1 .. 2 semitones off, the lowest carrier kept */
+                    if (k != lo)
+                        dt[k] = m1 * 21845 * (int32_t)(1u + (k & 1u));
+                } else if (carrier && k != lo)           /* DETUNE: the carriers +-40 cents, one way and the other */
+                    dt[k] = m1 * 8738 * ((ci++ & 1u) ? -1 : 1);
+                else if (!carrier)                       /* .. the modulators +-25 cents: the partials off their places */
+                    dt[k] = m1 * 5461 * ((mi++ & 1u) ? -1 : 1);
+            }
         }
     }
-    for (k = 0; k < 6u; k++) {
-        int carrier = (int)((car >> k) & 1u);
-        /* BRIGHTNESS: +-36 output-level steps (about +-27 dB) on the modulators; the carriers tilted by +-16 */
-        if (!carrier)
-            lvl[k] = mac[0] * 1179648;
-        else if (rmax > rmin)
-            lvl[k] = mac[0] * ((r[k] - rmin) * 128 / (rmax - rmin) - 64) * 8192;
-        if (fm_skews(pt->family)) {                      /* INHARMONIC: up to 1 .. 2 semitones off, the lowest carrier kept */
-            if (k != lo)
-                dt[k] = mac[1] * 21845 * (int32_t)(1u + (k & 1u));
-        } else if (carrier && k != lo)                   /* DETUNE: the carriers +-40 cents, one way and the other */
-            dt[k] = mac[1] * 8738 * ((ci++ & 1u) ? -1 : 1);
-        else if (!carrier)                               /* .. the modulators +-25 cents: the partials off their places */
-            dt[k] = mac[1] * 5461 * ((mi++ & 1u) ? -1 : 1);
+    {
+        int32_t m2 = mac[2], m3 = mac[3];
+        *fb = clampi(*fb + (m2 * 8 + (m2 < 0 ? -32 : 32)) / 64 + (m0 > 0 ? m0 / 32 : 0), 0, 7);   /* (and with BRIGHTNESS up) */
+        *lfoq8 = (uint32_t)clampi(256 + m3 * 4, 0, 512);
     }
-    *fb = clampi(*fb + (mac[2] * 8 + (mac[2] < 0 ? -32 : 32)) / 64 + (mac[0] > 0 ? mac[0] / 32 : 0), 0, 7);   /* (and with BRIGHTNESS up) */
-    *lfoq8 = (uint32_t)clampi(256 + mac[3] * 4, 0, 512);
 }
 static __typeof__(&fm_macros) volatile fm_macros_fp = fm_macros;   /* (the flash's way into the RAM code) */
 
@@ -263,10 +274,10 @@ static FAST int fm_render(fm_voice_t *v, const fm_patch_t *pt, int32_t *out, con
     const uint8_t *p = pt->p;
     int32_t bus[FM6_N], lv, ld, lf, dt[6] = {0, 0, 0, 0, 0, 0}, lvl[6] = {0, 0, 0, 0, 0, 0}, fb = p[FP_FB] & 7u;
     int32_t trem = Q15, grit = 0;
-    uint32_t i, lfoq8 = 256;
+    uint32_t i, lfoq8 = 256, alg = p[FP_ALG] & 31u;
     if (!v->live)
         return 0;
-    if (!v->n.down && fm6_note_done(&v->n, p, p[FP_ALG] & 31u)) {
+    if (!v->n.down && fm6_note_done(&v->n, p, alg)) {
         v->live = 0;
         return 0;
     }
@@ -275,10 +286,8 @@ static FAST int fm_render(fm_voice_t *v, const fm_patch_t *pt, int32_t *out, con
     lf = fm6_note_logfreq(v->note * 16, 0);
     if (mac && (mac[0] | mac[1] | mac[2] | mac[3])) {
         int8_t felt[NMAC];
-        for (i = 0; i < NMAC; i++) {                     /* (the knob's turn, felt early: its square root) */
-            int32_t m = mac[i], a = m < 0 ? -m : m, q = (int32_t)isqrt32((uint32_t)(a * MAC_MAX));
-            felt[i] = (int8_t)(m < 0 ? -q : q);
-        }
+        for (i = 0; i < NMAC; i++)                       /* (the knob's turn, felt early: its square root) */
+            felt[i] = mac_feel(mac[i]);
         mac = felt;
         fm_macros(pt, mac, dt, lvl, &fb, &lfoq8);
         if (mac[3] > 0) {                                /* a tremolo of its own, 1.5 .. 6 Hz, deeper as it turns */
@@ -287,24 +296,38 @@ static FAST int fm_render(fm_voice_t *v, const fm_patch_t *pt, int32_t *out, con
         }
         grit = mac[2];
     }
-    if (!fm6_note_compute(&v->n, p, bus, lv, ld, lf, p[FP_ALG] & 31u, fb, dt, lvl, lfoq8)) {
+    if (!fm6_note_compute(&v->n, p, bus, lv, ld, lf, alg, fb, dt, lvl, lfoq8)) {
         for (i = 0; i < FM6_N; i++)
             out[i] = 0;
         return 1;                                   /* below the threshold now, but not done */
     }
-    for (i = 0; i < FM6_N; i++) {
-        int32_t x = bus[i] - v->n.dc;              /* Q24 */
-        v->n.dc += x >> 10;                        /* a one-pole high-pass, ~7 Hz: FM puts sidebands at 0 Hz */
-        out[i] = (int32_t)(((int64_t)x * pt->gain) >> 21);   /* Q24 x Q12 -> Q15 */
-        if (grit > 0)                              /* SATURATION: saturated, about as loud */
-            out[i] = mulq15(tanh_q15(out[i] + mulq15(out[i], grit * (6 * Q15 / MAC_MAX))),
-                            Q15 - grit * (Q15 / 2 / MAC_MAX));
-        else if (grit < 0) {                       /* .. or smoothed: a low-pass from ~8 kHz down to ~300 Hz */
-            v->lp += mulq15(out[i] - v->lp, Q15 + grit * (Q15 * 96 / 100 / MAC_MAX));
-            out[i] = v->lp;
+    {
+        int32_t dc = v->n.dc, gain = pt->gain;
+        for (i = 0; i < FM6_N; i++) {
+            int32_t x = bus[i] - dc;               /* Q24 */
+            dc += x >> 10;                         /* a one-pole high-pass, ~7 Hz: FM puts sidebands at 0 Hz */
+            out[i] = (int32_t)(((int64_t)x * gain) >> 21);   /* Q24 x Q12 -> Q15 */
         }
-        if (trem != Q15)
-            out[i] = mulq15(out[i], trem);
+        v->n.dc = dc;
+        if (grit || trem != Q15) {
+            int32_t gdrv = grit * (6 * Q15 / MAC_MAX);
+            int32_t gatt = Q15 - grit * (Q15 / 2 / MAC_MAX);
+            int32_t glp = Q15 + grit * (Q15 * 96 / 100 / MAC_MAX);
+            int32_t lp = v->lp;
+            for (i = 0; i < FM6_N; i++) {
+                int32_t y = out[i];
+                if (grit > 0)                      /* SATURATION: saturated, about as loud */
+                    y = mulq15(tanh_q15(y + mulq15(y, gdrv)), gatt);
+                else if (grit < 0) {               /* .. or smoothed: a low-pass from ~8 kHz down to ~300 Hz */
+                    lp += mulq15(y - lp, glp);
+                    y = lp;
+                }
+                if (trem != Q15)
+                    y = mulq15(y, trem);
+                out[i] = y;
+            }
+            v->lp = lp;
+        }
     }
     return 1;
 }

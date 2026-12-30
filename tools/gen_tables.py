@@ -154,7 +154,7 @@ def main(path):
           "        p = 0;",
           "    if (p > 2047)",
           "        p = 2047;",
-          "    k = (2047u - (uint32_t)p) / 192u;",
+          "    k = ((2047u - (uint32_t)p) * 1366u) >> 18;",
           "    return PITCH_OCT[(uint32_t)p + 192u * k - (2048u - 192u)] >> k;",
           "}"]
     # 2^(i / 256), Q16, i = 0..256: the fractional part of exp2 (dsp.h exp2_q16)

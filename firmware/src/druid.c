@@ -57,17 +57,24 @@ typedef struct {
 
 typedef struct { uint16_t base, len, w; } dr_line_t;
 typedef struct {
+    int32_t c;                   /* the loss a period, Q30 */
+    uint32_t rt60;               /* samples to -60 dB (the period can glide independently) */
+    uint16_t h0, h1;             /* the FIR: brightness, 0 .. Q15 */
+    svf_c lpc;
+    int32_t dcomp;               /* Q16 */
+    uint16_t pos, sustain;       /* clamped pickup and high-damping adjustment, Q15 */
+} dr_sc_t;
+typedef struct {
     dr_line_t ln;
-    uint32_t inc;                /* its frequency, Q32 of the sample rate */
+    uint32_t inc;                /* cached frequency, Q32 of the sample rate */
+    int32_t per;                 /* cached period for inc, Q16 samples */
     int32_t delay;               /* its period, Q16 samples, as it glides */
     int32_t pos;                 /* the pickup's place, Q15 (glides) */
     int32_t dcomp;               /* the low-pass's delay made good, Q16 (glides) */
     int32_t fx1, fx2;            /* the FIR's last two inputs */
     svf_t lp;
-    int32_t acx, acy;            /* the dispersion's AC blocker */
-    int32_t bridge, dnoise;
-    int32_t out1, aux1;
     uint32_t lfo;                /* the sympathetic strings' slow wander */
+    dr_sc_t sc;
 } dr_str_t;
 typedef struct { int32_t y1, y2, a1, a2, b0; } dr_mode_t;   /* y Q15; a1, a2, b0 Q30 */
 
@@ -77,6 +84,7 @@ typedef struct {
     int8_t mac[NMAC];            /* EDIT's macros, felt (layers.c sets them each block) */
     int32_t note;
     uint32_t inc;                /* the note's frequency, Q32 */
+    int32_t per;                 /* its cached period, Q16 samples */
     rnd_t r;
     svf_t exf, pkf;              /* the exciter's low-pass; the plucker's */
     int32_t exdx, exdy;          /* its DC blocker */
@@ -87,12 +95,20 @@ typedef struct {
     int32_t pulse;               /* STRIKE: samples of the mallet's pulse left */
     int32_t plen;
     int32_t quiet;               /* blocks the voice has been near silence */
-    int32_t mkey;                /* (MODAL: what its coefficients were made for) */
-    int16_t amp[DR_MODES];       /* MODAL: each partial's level at the position, Q15 */
     dr_str_t s[DR_NSTR];
+    uint16_t c_br, c_dm;         /* all four strings share the same two control inputs */
+    uint16_t tuned_st;           /* structure + 1, cleared at note-on (new frequency) */
+    uint32_t glide_k;
+    /* Only STRING has dispersion, so one set of state and coefficients per voice. */
+    int32_t acx, acy, bridge, dnoise;
+    int32_t nfil, ninv, sp, na, acb, bc, apg;
     union {
         int16_t mem[DR_MEM];
-        dr_mode_t md[DR_MODES];
+        struct {
+            dr_mode_t md[DR_MODES];
+            int32_t mkey;
+            int16_t amp[DR_MODES];   /* each partial's level at the position, Q15 */
+        } modal;
     } u;
 } dr_voice_t;
 
@@ -106,25 +122,56 @@ AINL void ln_write(dr_voice_t *v, dr_line_t *l, int32_t x)
 AINL int32_t ln_at(const dr_voice_t *v, const dr_line_t *l, uint32_t d)   /* d samples ago (stmlib's Read) */
 {
     uint32_t i = l->w + d;
-    while (i >= l->len)
+    if (i >= l->len)                                     /* stretch tap is always shorter than its line */
         i -= l->len;
     return v->u.mem[l->base + i];
 }
-AINL int32_t ln_lin(const dr_voice_t *v, const dr_line_t *l, int32_t d16)   /* linear, Q16 delay */
+AINL uint32_t ln_index(const dr_line_t *l, int32_t d16)
 {
-    uint32_t di = (uint32_t)d16 >> 16;
-    int32_t f = d16 & 0xFFFF, a = ln_at(v, l, di), b = ln_at(v, l, di + 1u);
+    uint32_t i = l->w + ((uint32_t)d16 >> 16);
+    while (i >= l->len)                                  /* a gliding pickup can still span several lines */
+        i -= l->len;
+    return i;
+}
+AINL int32_t ln_lin_at(const int16_t *mem, uint32_t len, uint32_t i0, int32_t f)
+{
+    int32_t a = mem[i0], b = mem[i0 + 1u >= len ? 0u : i0 + 1u];
     return a + (int32_t)(((int64_t)(b - a) * f) >> 16);
 }
-AINL int32_t ln_hermite(const dr_voice_t *v, const dr_line_t *l, int32_t d16)   /* stmlib's ReadHermite */
+AINL int32_t ln_lin(const dr_voice_t *v, const dr_line_t *l, int32_t d16)   /* linear, Q16 delay */
 {
-    uint32_t di = (uint32_t)d16 >> 16;
-    int32_t f = d16 & 0xFFFF;
-    int32_t xm1 = ln_at(v, l, di - 1u), x0 = ln_at(v, l, di), x1 = ln_at(v, l, di + 1u), x2 = ln_at(v, l, di + 2u);
-    int32_t c = (x1 - xm1) >> 1, vv = x0 - x1, w = c + vv, a = w + vv + ((x2 - x0) >> 1), bn = w + a;
-    int32_t y = (int32_t)(((int64_t)a * f) >> 16) - bn;
-    y = (int32_t)(((int64_t)y * f) >> 16) + c;
-    return (int32_t)(((int64_t)y * f) >> 16) + x0;
+    return ln_lin_at(v->u.mem + l->base, l->len, ln_index(l, d16), d16 & 0xFFFF);
+}
+AINL int32_t ln_hermite_at(const int16_t *mem, uint32_t len, uint32_t i0, int32_t f)
+{
+    int32_t xm1, x0, x1, x2;
+    if (i0 >= 1u && i0 + 2u < len) {
+        xm1 = mem[i0 - 1u];
+        x0 = mem[i0];
+        x1 = mem[i0 + 1u];
+        x2 = mem[i0 + 2u];
+    } else {
+        xm1 = mem[i0 ? i0 - 1u : len - 1u];
+        x0 = mem[i0];
+        x1 = mem[i0 + 1u >= len ? i0 + 1u - len : i0 + 1u];
+        x2 = mem[i0 + 2u >= len ? i0 + 2u - len : i0 + 2u];
+    }
+    {
+        int32_t c = (x1 - xm1) >> 1, vv = x0 - x1, w = c + vv, a = w + vv + ((x2 - x0) >> 1), bn = w + a;
+        int32_t y = (int32_t)(((int64_t)a * f) >> 16) - bn;
+        y = (int32_t)(((int64_t)y * f) >> 16) + c;
+        return (int32_t)(((int64_t)y * f) >> 16) + x0;
+    }
+}
+AINL int32_t ln_hermite(const dr_voice_t *v, const dr_line_t *l, int32_t d16, int bounded)
+{
+    uint32_t i0 = l->w + ((uint32_t)d16 >> 16);
+    if (bounded) {                                       /* clamped delay: at most one wrap */
+        if (i0 >= l->len)
+            i0 -= l->len;
+    } else
+        i0 = ln_index(l, d16);                           /* the stretch path can exceed a line */
+    return ln_hermite_at(v->u.mem + l->base, l->len, i0, d16 & 0xFFFF);
 }
 /* 2^(e / 65536) for e <= 0, Q30 -- near 1 to 30 bits (a string's loss a period is a hair below 1) */
 static int32_t dr_exp2n(int32_t e)
@@ -153,18 +200,11 @@ static int32_t dr_sinpi(uint32_t f)
 /* Stmlib's Squash: a steep S, 0 .. 1 Q15 */
 static int32_t dr_squash(int32_t x)
 {
-    int64_t y;
+    int32_t y = (x < Q15 / 2 ? x : Q15 - x) * 2;
     int k;
-    if (x < Q15 / 2) {
-        y = (int64_t)x * 2;
-        for (k = 0; k < 4; k++)
-            y = (y * y) >> 15;
-        return (int32_t)(y / 2);
-    }
-    y = 2 * Q15 - (int64_t)x * 2;
     for (k = 0; k < 4; k++)
-        y = (y * y) >> 15;
-    return (int32_t)(Q15 - y / 2);
+        y = (y * y) >> 15;                               /* 0 .. Q15, including at the midpoint */
+    return x < Q15 / 2 ? y / 2 : Q15 - y / 2;
 }
 /* a phase increment's period, Q16 samples */
 static int32_t dr_period(uint32_t inc) { return inc <= Q16 ? 0x7FFFFFFF : (int32_t)udiv64_32((uint32_t)Q16, 0, inc); }
@@ -199,23 +239,27 @@ static void dr_layout(dr_voice_t *v, uint32_t model)
 }
 static void dr_note_on(dr_voice_t *v, const dr_design_t *d, int32_t note, int fresh)
 {
-    uint32_t k;
+    uint32_t k, inc = pitch_inc(note * 16);
     if (fresh || !v->live) {
         rnd_t r = v->r;
         memset(v, 0, sizeof *v - sizeof v->u);
         v->r = r;
-        if (d->model == DM_MODAL)
-            memset(v->u.md, 0, sizeof v->u.md);
-        else
+        if (d->model == DM_MODAL) {
+            memset(&v->u.modal, 0, sizeof v->u.modal);
+            v->u.modal.mkey = -1;
+        } else
             memset(v->u.mem, 0, sizeof v->u.mem);
         dr_layout(v, d->model);
-        v->mkey = -1;
     }
     v->note = note;
-    v->inc = pitch_inc(note * 16);
+    v->tuned_st = 0;
+    if (inc != v->inc) {
+        v->inc = inc;
+        v->per = dr_period(inc);
+    }
     for (k = 0; k < DR_NSTR; k++)
         if (!v->s[k].delay)
-            v->s[k].delay = dr_period(v->inc);
+            v->s[k].delay = v->per;
     v->live = 1;
     v->gate = 1;
     v->trig = 1;
@@ -226,9 +270,9 @@ static void dr_note_off(dr_voice_t *v) { v->gate = 0; }
 /* the macros on the design's four, Q15 (each half the range either way) */
 static int32_t dr_knob(int32_t base, int32_t m) { return clampi(base + m * (Q15 / (2 * MAC_MAX)), 0, Q15); }
 
-/* the excitation: n samples into x (Q15), at the note's frequency */
-static void dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t n, int32_t bright, int32_t pos,
-                      int32_t nstr)
+/* Returns zero for silence. A silent modal block need not write x at all. */
+static int dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t n, int32_t bright, int32_t pos,
+                     int32_t nstr)
 {
     uint32_t i;
     int32_t cut = mulq15(bright, 2 * Q15 - bright);          /* Rings: b (2 - b) */
@@ -236,17 +280,17 @@ static void dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t 
     svf_c ec;
     if (!v->trig && !v->burst && !v->pulse && v->exq > 8u &&
         !(d->exc == DX_BOW && v->bow > 0) && !(d->exc == DX_DUST && v->gate)) {   /* (nothing left in it) */
-        for (i = 0; i < n; i++)
-            x[i] = 0;
-        return;
+        if (d->model != DM_MODAL)
+            for (i = 0; i < n; i++)
+                x[i] = 0;
+        return 0;
     }
     fc = (int32_t)(((int64_t)f_hz * exp2_q16((cut - Q15 / 2) * 8 * 2)) >> 16);   /* f x 2^((c - 0.5) x 8) */
-    svf_coef(&ec, clampi(fc, 20, TANG_FMAX), 6144);         /* q 1.5 */
     if (v->trig) {
         v->trig = 0;
         if (d->exc == DX_PLUCK) {                            /* Rings' plucker */
             int32_t ratio = mulq15(pos, 29491) + 1638;       /* 0.05 .. 0.95 */
-            int32_t per = (int32_t)(((int64_t)dr_period(v->inc) * ratio) >> 15);   /* Q16 */
+            int32_t per = (int32_t)(((int64_t)v->per * ratio) >> 15);   /* Q16 */
             v->burst = per >> 16;
             while (per >= (255 << 16))
                 per >>= 1;
@@ -255,20 +299,6 @@ static void dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t 
         } else if (d->exc == DX_STRIKE) {                    /* a mallet: harder, shorter */
             v->plen = v->pulse = clampi(4 + mulq15(Q15 - bright, 60), 2, 64);
         }
-    }
-    for (i = 0; i < n; i++) {
-        int32_t e = 0;
-        if (d->exc == DX_STRIKE && v->pulse) {
-            uint32_t ph = (uint32_t)(v->plen - v->pulse) * (0x80000000u / (uint32_t)v->plen);
-            e = sin_ph(ph) * 2;                              /* half a sine */
-            v->pulse--;
-        } else if (d->exc == DX_BOW) {
-            e = mulq15(rnd_bi(&v->r), mulq15(v->bow, d->level));
-        } else if (d->exc == DX_DUST && v->gate) {
-            if ((rnd_next(&v->r) >> 8) < (uint32_t)((d->rate * 380) >> 8))   /* (rate Hz Q8 / FS x 2^24) */
-                e = mulq15(rnd_bi(&v->r), d->level) * 3;
-        }
-        x[i] = svf_run(&v->exf, &ec, e, 1);
     }
     if (d->exc == DX_PLUCK) {                                /* noise for its share of the period, a comb, a low-pass */
         svf_c pc;
@@ -282,7 +312,25 @@ static void dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t 
             }
             o = in + mulq15(ln_lin(v, &v->comb, v->cper), g);
             ln_write(v, &v->comb, o);
-            x[i] += svf_run(&v->pkf, &pc, o, 1);
+            x[i] = svf_run(&v->pkf, &pc, o, 1);
+        }
+    } else {
+        uint32_t step = v->pulse ? 0x80000000u / (uint32_t)v->plen : 0;
+        int32_t bow = mulq15(v->bow, d->level);
+        svf_coef(&ec, clampi(fc, 20, TANG_FMAX), 6144);      /* q 1.5 */
+        for (i = 0; i < n; i++) {
+            int32_t e = 0;
+            if (d->exc == DX_STRIKE && v->pulse) {
+                uint32_t ph = (uint32_t)(v->plen - v->pulse) * step;
+                e = sin_ph(ph) * 2;                          /* half a sine */
+                v->pulse--;
+            } else if (d->exc == DX_BOW) {
+                e = mulq15(rnd_bi(&v->r), bow);
+            } else if (d->exc == DX_DUST && v->gate) {
+                if ((rnd_next(&v->r) >> 8) < (uint32_t)((d->rate * 380) >> 8))   /* (rate Hz Q8 / FS x 2^24) */
+                    e = mulq15(rnd_bi(&v->r), d->level) * 3;
+            }
+            x[i] = svf_run(&v->exf, &ec, e, 1);
         }
     }
     {   /* the DC blocker (1 - 10 / FS), and Rings' 1 / sqrt(2 strings) */
@@ -295,118 +343,169 @@ static void dr_excite(dr_voice_t *v, const dr_design_t *d, int32_t *x, uint32_t 
             pk = absi(x[i]) > pk ? absi(x[i]) : pk;
         }
         v->exq = pk > 1 ? 0 : (uint8_t)(v->exq < 255u ? v->exq + 1u : 255u);
+        return pk != 0;                                  /* even a ±1 sample must drive the modes */
     }
 }
 
 /* ------------------------------------------------------------ a string --- */
-typedef struct {
-    int32_t c;                   /* the loss a period, Q30 */
-    int32_t h0, h1;              /* the FIR: brightness, Q15 */
-    svf_c lpc;
-    int32_t dcomp;               /* Q16 */
-    int32_t disp;                /* Q15, -1 .. 1 */
-    int32_t pos;                 /* the clamped position, Q15 */
-    int32_t nfil;                /* the dispersion noise's low-pass, Q15 */
-} dr_sc_t;
-/* a string's coefficients for a block (Rings: String::ProcessInternal, its head) */
-static void dr_coef(dr_sc_t *k, int32_t delay16, uint32_t inc, int32_t bright, int32_t damp, int32_t pos, int32_t disp)
+/* The loss a period 2^(-10 delay / rt60). Only this part follows a sympathetic glide. */
+static int32_t dr_loss(const dr_sc_t *k, int32_t delay16)
 {
-    int32_t lf = mulq15(damp, 2 * Q15 - damp), b2 = mulq15(bright, bright), cut, f_hz, df, e;
-    uint32_t rt60;
-    /* the time to -60 dB: 0.07 s x 2^(lf x 8), samples; the loss a period 2^(-10 delay / rt60) */
-    rt60 = (uint32_t)(((uint64_t)3087 * exp2_q16(lf * 16)) >> 16);
-    e = -(int32_t)(udiv64_32(0, (uint32_t)delay16 * 10u, rt60 ? rt60 : 1u) > 0x7FFFFFFFu ? 0x7FFFFFFF
-                   : udiv64_32(0, (uint32_t)delay16 * 10u, rt60 ? rt60 : 1u));
-    e = e < -(127 << 16) / 12 ? -(127 << 16) / 12 : e;
-    k->c = dr_exp2n(e);
-    k->nfil = (int32_t)(exp2_q16((bright - Q15) * 8) >> 1);     /* 2^((b - 1) x 4), Q15 */
-    cut = 24 * 256 + ((mulq15(damp, damp) * 48 + b2 * 24) >> 7);  /* semitones, Q8 */
+    uint32_t q = (uint32_t)delay16 * 10u / k->rt60;
+    int32_t c = dr_exp2n(-(int32_t)(q > (127u << 16) / 12u ? (127u << 16) / 12u : q));
+    return c + (int32_t)(((int64_t)((1 << 30) - c) * k->sustain) >> 15);
+}
+/* A string's coefficients (Rings: String::ProcessInternal, its head). b2 shared by the secondaries. */
+static void dr_coef(dr_sc_t *k, int32_t delay16, uint32_t inc, int32_t b2, int32_t damp)
+{
+    int32_t lf = mulq15(damp, 2 * Q15 - damp), cut, f_hz, df;
+    /* the time to -60 dB: 0.07 s x 2^(lf x 8), at least 3087 samples */
+    k->rt60 = (uint32_t)(((uint64_t)3087 * exp2_q16(lf * 16)) >> 16);
+    /* Above 0.95 the original unsigned sympathetic interpolation carries a high bit
+     * into damp. Keep its 32-bit wrap in both products, including the cutoff. */
+    cut = 24 * 256 + ((int32_t)((uint32_t)mulq15(damp, damp) * 48u + (uint32_t)b2 * 24u) >> 7);
     cut = cut > 84 * 256 ? 84 * 256 : cut;
+    k->sustain = 0;
     if (damp >= 31130) {                                          /* >= 0.95: on to no decay at all */
-        int32_t t = (damp - 31130) * 20;                          /* Q15 */
-        k->c += (int32_t)(((int64_t)((1 << 30) - k->c) * t) >> 15);
+        int32_t t = (int32_t)((uint32_t)(damp - 31130) * 20u);    /* Q15 */
+        k->sustain = (uint16_t)t;
         b2 += mulq15(Q15 - b2, t);
         cut += mulq15(128 * 256 - cut, t);
     }
+    k->c = dr_loss(k, delay16);
     f_hz = (int32_t)(((uint64_t)inc * FS) >> 32);
-    df = (int32_t)(((int64_t)f_hz * exp2_q16((cut << 8) / 12)) >> 16);
+    df = (int32_t)(((int64_t)f_hz * exp2_q16((cut * 256) / 12)) >> 16);
     svf_coef(&k->lpc, clampi(df, 20, TANG_FMAX), 2048);           /* q 0.5 */
     {   /* the low-pass's delay at the string's frequency, made good: 1 - atan(2^(-cut / 12)) / pi */
-        int32_t y = (int32_t)exp2_q16(-(cut << 8) / 12) >> 1;   /* Q15, <= 0.25 */
+        int32_t y = (int32_t)exp2_q16(-(cut * 256) / 12) >> 1;
         int32_t y3 = mulq15(mulq15(y, y), y), at = y - y3 / 3 + mulq15(mulq15(y3, y), y) / 5;
         k->dcomp = Q16 - mulq15(at, 10430) * 2;                   /* (/ pi; Q15 to Q16) */
     }
-    k->h0 = (Q15 + b2) >> 1;
-    k->h1 = (Q15 - b2) >> 2;
-    k->disp = disp;
-    k->pos = Q15 / 2 - mulq15(32113, absi(pos - Q15 / 2));       /* 0.5 - 0.98 |pos - 0.5| */
+    k->h0 = (uint16_t)((Q15 + b2) >> 1);
+    k->h1 = (uint16_t)((Q15 - b2) >> 2);
+}
+static void dr_dispersion(dr_voice_t *v, int32_t st, int32_t bright)
+{
+    int32_t dsp = st < 7864 ? (st - 7864) * 544 / 131 : st > 8520 ? mulq15(st - 8520, 44282) : 0;
+    int32_t na;
+    dsp = clampi(dsp, -Q15, Q15);
+    v->nfil = (int32_t)(exp2_q16((bright - Q15) * 8) >> 1);
+    v->ninv = (int32_t)(0x40000000u / (uint32_t)(6554 + v->nfil));   /* 1 / (0.2 + nf), Q15 */
+    v->sp = dsp <= 0 ? 0 : mulq15(mulq15(dsp, 2 * Q15 - dsp), 15565);   /* x 0.475 */
+    na = dsp > 24576 ? (dsp - 24576) * 4 : 0;
+    v->na = mulq15(mulq15(na, na), 819);                          /* x 0.025 */
+    v->acb = dsp < 0 ? -dsp : 0;
+    v->bc = mulq15(mulq15(v->acb, v->acb), 328);                 /* x 0.01 */
+    v->apg = -(20250 * dsp / (4915 + absi(dsp)));                /* -0.618 d / (0.15 + |d|), Q15 */
+}
+AINL int32_t dr_filter(int32_t x, int32_t *fx1, int32_t *fx2, int32_t h0, int32_t h1, int32_t kc,
+                       svf_t *lp, const svf_c *lpc)
+{
+    int32_t sa = mulq15(h0, *fx1) + mulq15(h1, x + *fx2);        /* the FIR (brightness) */
+    *fx2 = *fx1;
+    *fx1 = x;
+    return svf_run(lp, lpc, (int32_t)(((int64_t)sa * kc) >> 30), 1);
+}
+AINL int32_t dr_sympa_delay(int32_t period, int32_t comp, int32_t dmax)
+{
+    /* High damping can wrap the compensated delay. Subtract the FIR sample before clamping. */
+    return clampi((int32_t)((uint32_t)mulq16(period, comp) - Q16), 4 << 16, dmax);
 }
 /* n samples of string s on in[] into out[] and aux[] (the pickup), with or without dispersion */
-static void dr_string(dr_voice_t *v, dr_str_t *s, const dr_sc_t *k, int32_t delay1, const int32_t *in, int32_t *out,
+static void dr_string(dr_voice_t *v, dr_str_t *s, int32_t pos, int32_t delay1, const int32_t *in, int32_t *out,
                       int32_t *aux, uint32_t n, int disp_on)
 {
     uint32_t i;
+    dr_sc_t *k = &s->sc;
+    k->pos = (uint16_t)(Q15 / 2 - mulq15(32113, absi(pos - Q15 / 2)));   /* only the pickup follows the LFO */
+    dr_line_t line = s->ln;
     int32_t d0 = s->delay, dd = (delay1 - d0) / (int32_t)n;
     int32_t p0 = s->pos, dp = (k->pos - p0) / (int32_t)n, c0 = s->dcomp ? s->dcomp : k->dcomp;
     int32_t dc = (k->dcomp - c0) / (int32_t)n;
-    int32_t sp = 0, na = 0, bc = 0, acb = 0, apg = 0, nf = k->nfil, ninv = 0;
-    dr_line_t *st = &v->s[1].ln;                                   /* (STRING: the stretch line) */
-    if (disp_on) {
-        int32_t dsp = k->disp;
-        sp = dsp <= 0 ? 0 : mulq15(mulq15(dsp, 2 * Q15 - dsp), 15565);   /* x 0.475 */
-        na = dsp > 24576 ? (dsp - 24576) * 4 : 0;
-        na = mulq15(mulq15(na, na), 819);                          /* x 0.025 */
-        acb = dsp < 0 ? -dsp : 0;
-        bc = mulq15(mulq15(acb, acb), 328);                        /* x 0.01 */
-        apg = -(20250 * dsp / (4915 + absi(dsp)));                    /* -0.618 d / (0.15 + |d|), Q15 */
-        ninv = (int32_t)(0x40000000u / (uint32_t)(6554 + nf));         /* 1 / (0.2 + nf), Q15 */
-    }
-    for (i = 0; i < n; i++) {
-        int32_t delay, cdelay, x, sa;
-        s->delay = d0 += dd;
-        s->pos = p0 += dp;
-        s->dcomp = c0 += dc;
-        cdelay = (int32_t)(((int64_t)d0 * p0) >> 15);
-        delay = (int32_t)(((int64_t)d0 * c0) >> 16) - Q16;        /* (the IIR's delay, and the FIR's sample) */
-        if (disp_on) {
-            int32_t ap, mn, fm = Q16;
-            int32_t nz = (int32_t)(((int64_t)rnd_bi(&v->r) * ninv) >> 15);   /* / (0.2 + nf) */
-            s->dnoise += mulq15(nz - s->dnoise, nf);
-            fm += (int32_t)(((int64_t)s->dnoise * na) >> 14);
-            fm -= (int32_t)(((int64_t)s->bridge * bc) >> 14);
-            delay = (int32_t)(((int64_t)delay * fm) >> 16);
-            ap = (int32_t)(((int64_t)delay * sp) >> 15);
-            mn = delay - ap;
+    int32_t fx1 = s->fx1, fx2 = s->fx2, h0 = k->h0, h1 = k->h1, kc = k->c;
+    svf_t lp = s->lp;
+    svf_c lpc = k->lpc;
+    int32_t dmax = (int32_t)(s->ln.len - 4u) << 16;
+    if (!disp_on && !dd && !dp && !dc) {                         /* SYMPATHETIC: both taps settled */
+        const int16_t *mem = v->u.mem + line.base;
+        uint32_t len = line.len;
+        int32_t delay = dr_sympa_delay(d0, c0, dmax);
+        int32_t cdelay = maxi(mulq15(d0, p0), 2 << 16);
+        int32_t f = delay & 0xFFFF, cf = cdelay & 0xFFFF;
+        uint32_t i0 = ln_index(&line, delay), ci0 = ln_index(&line, cdelay);
+        for (i = 0; i < n; i++) {
+            int32_t x = ln_hermite_at(mem, len, i0, f) + in[i];
+            x = dr_filter(x, &fx1, &fx2, h0, h1, kc, &lp, &lpc);
+            ln_write(v, &line, x);
+            i0 = i0 ? i0 - 1u : len - 1u;
+            ci0 = ci0 ? ci0 - 1u : len - 1u;                    /* pickup reads after the write */
+            out[i] += x;
+            aux[i] += ln_lin_at(mem, len, ci0, cf);
+        }
+    } else if (!disp_on) {
+        for (i = 0; i < n; i++) {
+            int32_t x, delay, cdelay;
+            d0 += dd;
+            p0 += dp;
+            c0 += dc;
+            cdelay = maxi(mulq15(d0, p0), 2 << 16);
+            delay = dr_sympa_delay(d0, c0, dmax);
+            x = ln_hermite(v, &line, delay, 1) + in[i];
+            x = dr_filter(x, &fx1, &fx2, h0, h1, kc, &lp, &lpc);
+            ln_write(v, &line, x);
+            out[i] += x;
+            aux[i] += ln_lin(v, &line, cdelay);
+        }
+    } else {
+        dr_line_t *st = &v->s[1].ln;                               /* (STRING: the stretch line) */
+        int32_t nf = v->nfil, sp = v->sp, na = v->na, acb = v->acb, bc = v->bc, apg = v->apg, ninv = v->ninv;
+        int32_t delay = 0, cdelay = 0, ap = 0, mn = 0;
+        int moving = dd || dp || dc || na || bc;
+        for (i = 0; i < n; i++) {
+            int32_t x;
+            int32_t nz = mulq15(rnd_bi(&v->r), ninv);              /* / (0.2 + nf) */
+            v->dnoise += mulq15(nz - v->dnoise, nf);               /* keep evolving even at a fixed tap */
+            if (moving || !i) {
+                int32_t fm = Q16 + (int32_t)(((int64_t)v->dnoise * na) >> 14)
+                                 - (int32_t)(((int64_t)v->bridge * bc) >> 14);
+                d0 += dd;
+                p0 += dp;
+                c0 += dc;
+                cdelay = maxi(mulq15(d0, p0), 2 << 16);
+                delay = mulq16(mulq16(d0, c0) - Q16, fm);
+                ap = mulq15(delay, sp);
+                mn = delay - ap;
+            }
             if (ap >= (4 << 16) && mn >= (4 << 16) && (ap >> 16) < (int32_t)st->len) {
                 int32_t rd, wr;
-                x = ln_hermite(v, &s->ln, mn);
-                rd = ln_at(v, st, (uint32_t)(ap >> 16));          /* stmlib's Allpass */
-                wr = x + mulq15(apg, rd);
+                x = ln_hermite(v, &line, mn, 0);
+                rd = ln_at(v, st, (uint32_t)(ap >> 16));           /* stmlib's Allpass */
+                wr = x + ((apg * rd) >> 15);
                 ln_write(v, st, wr);
                 x = rd - mulq15(wr, apg);
             } else
-                x = ln_hermite(v, &s->ln, clampi(delay, 4 << 16, (int32_t)(s->ln.len - 4u) << 16));
+                x = ln_hermite(v, &line, clampi(delay, 4 << 16, dmax), 1);
             {   /* the AC blocker, the curved bridge */
-                int32_t y = x - s->acx + s->acy - (s->acy >> 11), val, sg;
-                s->acx = x;
-                s->acy = y;
+                int32_t y = x - v->acx + v->acy - (v->acy >> 11), val, sg;
+                v->acx = x;
+                v->acy = y;
                 x += mulq15(acb, y - x);
                 val = absi(x) - 819;
                 sg = x > 0 ? 2 : -3;
-                s->bridge = ((absi(val) + val) * sg) >> 1;
+                v->bridge = ((absi(val) + val) * sg) >> 1;
             }
-        } else
-            x = ln_hermite(v, &s->ln, clampi(delay, 4 << 16, (int32_t)(s->ln.len - 4u) << 16));
-        x += in[i];
-        sa = mulq15(k->h0, s->fx1) + mulq15(k->h1, x + s->fx2);    /* the FIR (brightness) */
-        s->fx2 = s->fx1;
-        s->fx1 = x;
-        x = (int32_t)(((int64_t)sa * k->c) >> 30);
-        x = svf_run(&s->lp, &k->lpc, x, 1);
-        ln_write(v, &s->ln, x);
-        out[i] += x;
-        aux[i] += ln_lin(v, &s->ln, cdelay < (2 << 16) ? 2 << 16 : cdelay);
+            x = dr_filter(x + in[i], &fx1, &fx2, h0, h1, kc, &lp, &lpc);
+            ln_write(v, &line, x);
+            out[i] += x;
+            aux[i] += ln_lin(v, &line, cdelay);
+        }
     }
+    s->ln.w = line.w;
+    s->fx1 = fx1;
+    s->fx2 = fx2;
+    s->lp = lp;
+    s->pos = p0;
+    s->dcomp = c0;
     s->delay = delay1;
 }
 
@@ -444,7 +543,7 @@ static void dr_modes(dr_voice_t *v, int32_t st, int32_t bright, int32_t damp, in
     qlr = mulq15(mulq15(st, 2 * Q15 - st), 3277);               /* s (2 - s) 0.1 */
     for (k = 0; k < DR_MODES; k++) {
         uint64_t f = ((uint64_t)v->inc * (uint32_t)(k + 1u) * (uint32_t)stretch) >> 16;   /* the partial, Q32 */
-        dr_mode_t *m = &v->u.md[k];
+        dr_mode_t *m = &v->u.modal.md[k];
         int32_t s1, s2, r, cw, x;
         uint64_t qm;
         if (f >= 2104533975ull || stretch <= 0)                /* 0.49 */
@@ -468,7 +567,7 @@ static void dr_modes(dr_voice_t *v, int32_t st, int32_t bright, int32_t damp, in
                                 -0x7FFFFFFF, 0x7FFFFFFF);
         m->a2 = (int32_t)(((int64_t)r * r) >> 30);
         m->b0 = (int32_t)(((int64_t)s2 * s2) >> 33);             /* sin^2, x 0.125 (Rings' input) */
-        v->amp[k] = (int16_t)(sin_ph((uint32_t)(((uint64_t)(uint32_t)pos * (k + 1u)) << 17) + 0x40000000u) >> 0);
+        v->u.modal.amp[k] = (int16_t)(sin_ph((uint32_t)(((uint64_t)(uint32_t)pos * (k + 1u)) << 17) + 0x40000000u) >> 0);
         stretch += stiff;
         stiff = stiff < 0 ? mulq15(stiff, 30474) : mulq15(stiff, 32113);   /* x 0.93, x 0.98 */
         ql += mulq15(qlr, Q15 - ql);
@@ -477,10 +576,40 @@ static void dr_modes(dr_voice_t *v, int32_t st, int32_t bright, int32_t damp, in
     v->nmodes = (uint8_t)nm;
 }
 
+/* SYMPATHETIC: only the note and STRUCTURE move the four target periods.
+ * The actual delays keep gliding toward them on every block. */
+static void dr_tune(dr_voice_t *v, int32_t st)
+{
+    static const int16_t notes[9] = {-6144, -3072, -1797, 0, 1797, 3072, 4869, 6144, 6144};   /* semitones Q8 */
+    int32_t p = st;
+    uint32_t k;
+    for (k = 0; k < DR_NSTR; k++) {
+        dr_str_t *s = &v->s[k];
+        uint32_t inc = v->inc;                                 /* +3 Q8 on string 3 rounds down at Q4 */
+        uint32_t min_inc = k ? 0xFFFFFFFFu / 282u : 0xFFFFFFFFu / 1018u;   /* line length - 6 */
+        if (k == 1u || k == 2u) {
+            int32_t x = p * 7, ii = x >> 15, fq = dr_squash(x & 0x7FFF);
+            int32_t offset = notes[ii] + mulq15(notes[ii + 1] - notes[ii], fq);
+            inc = pitch_inc(v->note * 16 + (offset >> 4));
+            p += mulq15(Q15 - p, 6554);
+        }
+        while (inc < min_inc)
+            inc <<= 1;                                         /* an octave up where it would not fit */
+        if (inc != s->inc) {
+            s->inc = inc;
+            s->per = inc == v->inc ? v->per : dr_period(inc);
+        }
+    }
+}
+
+/* ceil(2^35 / 20): error <= 0.0375 for int32_t, less than one remainder step (0.05).
+ * Negative products round down, even at exact multiples of 20; correct to truncation. */
+AINL int32_t dr_sympa_input(int32_t x) { return (int32_t)(((int64_t)x * 1717986919) >> 35) + (x < 0); }
+
 /* ------------------------------------------------------------ a block --- */
 static int dr_render(dr_voice_t *v, const dr_design_t *d, int32_t *out, uint32_t n)
 {
-    int32_t ex[CTL], o[CTL], a[CTL], sy[CTL];
+    int32_t ex[CTL], o[CTL], a[CTL];
     int32_t st = dr_knob(d->structure, v->mac[0]), br = dr_knob(d->brightness, v->mac[1]);
     int32_t dm = dr_knob(d->damping, v->mac[2]), ps = dr_knob(d->position, v->mac[3]);
     uint32_t i, k;
@@ -502,21 +631,37 @@ static int dr_render(dr_voice_t *v, const dr_design_t *d, int32_t *out, uint32_t
     if (d->model == DM_MODAL) {
         int32_t key = (int32_t)((uint32_t)(st >> 9) | (uint32_t)(br >> 9) << 6 | (uint32_t)(dm >> 9) << 12 |
                                 (uint32_t)(ps >> 9) << 18 | (uint32_t)(v->note & 63) << 24);
-        dr_excite(v, d, ex, n, br, ps, 1);
-        for (i = 0; i < n; i++)
-            ex[i] *= 4;                                        /* (a body takes more to ring than a string) */
-        if (key != v->mkey) {
+        int active = dr_excite(v, d, ex, n, br, ps, 1);
+        if (active)
+            for (i = 0; i < n; i++)
+                ex[i] *= 4;                                        /* (a body takes more to ring than a string) */
+        if (key != v->u.modal.mkey) {
             dr_modes(v, st, mulq15(br, br), dm, ps);
-            v->mkey = key;
+            v->u.modal.mkey = key;
         }
         for (k = 0; k < v->nmodes; k++) {
-            dr_mode_t *m = &v->u.md[k];
-            int32_t y1 = m->y1, y2 = m->y2, amp = v->amp[k], *dst = (k & 1u) ? a : o;
-            for (i = 0; i < n; i++) {
-                int32_t y = (int32_t)(((int64_t)m->b0 * ex[i] + (int64_t)m->a1 * y1 - (int64_t)m->a2 * y2) >> 30);
-                y2 = y1;
-                y1 = y;
-                dst[i] += mulq15(y, amp);
+            dr_mode_t *m = &v->u.modal.md[k];
+            int32_t y1 = m->y1, y2 = m->y2, amp = v->u.modal.amp[k], *dst = (k & 1u) ? a : o;
+            int32_t b0 = m->b0, a1 = m->a1, a2 = m->a2;
+            /* A pickup node silences the mix only. The mode keeps ringing as the pickup moves. */
+            if (!active && !y1 && !y2)
+                continue;
+            if (active) {
+                for (i = 0; i < n; i++) {
+                    int32_t y = (int32_t)(((int64_t)b0 * ex[i] + (int64_t)a1 * y1 - (int64_t)a2 * y2) >> 30);
+                    y2 = y1;
+                    y1 = y;
+                    if (amp)
+                        dst[i] += mulq15(y, amp);
+                }
+            } else {
+                for (i = 0; i < n; i++) {
+                    int32_t y = (int32_t)(((int64_t)a1 * y1 - (int64_t)a2 * y2) >> 30);
+                    y2 = y1;
+                    y1 = y;
+                    if (amp)
+                        dst[i] += mulq15(y, amp);
+                }
             }
             if (absi(y1) > (1 << 26) || absi(y2) > (1 << 26)) {   /* (a bowed body ringing up: held in range) */
                 y1 >>= 1;
@@ -525,61 +670,54 @@ static int dr_render(dr_voice_t *v, const dr_design_t *d, int32_t *out, uint32_t
             m->y1 = y1;
             m->y2 = y2;
         }
-    } else if (d->model == DM_STRING) {
-        dr_sc_t c;
-        int32_t disp = st < 7864 ? (st - 7864) * 544 / 131 : st > 8520 ? mulq15(st - 8520, 44282) : 0;   /* x 4.166 */
-        int32_t per = dr_period(v->inc);
-        dr_excite(v, d, ex, n, br, ps, 1);
-        dr_coef(&c, per, v->inc, br, dm, ps, clampi(disp, -Q15, Q15));
-        dr_string(v, &v->s[0], &c, per, ex, o, a, n, 1);
-    } else {                                                   /* SYMPATHETIC: a string, and three driven by it */
+    } else {
         static const uint32_t LFO[DR_NSTR] = {0, 1246900, 1091037, 716968};   /* 0.4, 0.35, 0.23 Hz: a block's step */
-        int32_t notes[9], fr[DR_NSTR], p = st;
-        int32_t nn = v->note * 256;                            /* semitones Q8 */
-        dr_excite(v, d, ex, n, br, ps, DR_NSTR);
-        notes[0] = nn - 24 * 256;
-        notes[1] = nn - 12 * 256;
-        notes[2] = nn - 1797;                                  /* 7.01955 */
-        notes[3] = nn;
-        notes[4] = nn + 1797;
-        notes[5] = nn + 12 * 256;
-        notes[6] = nn + 4869;                                  /* 19.01955 */
-        notes[7] = notes[8] = nn + 24 * 256;
-        fr[0] = nn;
-        for (k = 1; k < 3u; k++) {
-            int32_t x = p * 7, ii = x >> 15, fq = dr_squash(x & 0x7FFF);
-            ii = ii > 7 ? 7 : ii;
-            fr[k] = notes[ii] + mulq15(notes[ii + 1] - notes[ii], fq);
-            p += mulq15(Q15 - p, 6554);
+        int single = d->model == DM_STRING;
+        int retune = v->tuned_st != st + 1;
+        int refresh = retune || v->c_br != br || v->c_dm != dm;
+        dr_str_t *first = &v->s[0];
+        int32_t per;
+        dr_excite(v, d, ex, n, br, ps, single ? 1 : DR_NSTR);
+        if (!single && retune)
+            dr_tune(v, st);
+        per = single ? v->per : first->per;
+        if (refresh) {
+            if (single && (retune || v->c_br != br))
+                dr_dispersion(v, st, br);
+            dr_coef(&first->sc, per, single ? v->inc : first->inc, mulq15(br, br), dm);
         }
-        fr[3] = nn + 3;                                        /* + 0.013 semitone */
-        for (k = 0; k < DR_NSTR; k++) {
-            dr_str_t *s = &v->s[k];
-            dr_sc_t c;
-            int32_t b = br, dd = dm, pp = ps, per, tgt;
-            uint32_t inc = (uint32_t)(((uint64_t)pitch_inc((fr[k] * 16) >> 8)));
-            const int32_t *src = ex;
-            while (inc < 0xFFFFFFFFu / (uint32_t)(s->ln.len - 6u) && inc < 0x40000000u)
-                inc <<= 1;                                     /* (an octave up where it would not fit) */
-            per = dr_period(inc);
-            if (k) {
-                int32_t amt = mulq15(Q15 / 2 - absi(Q15 / 2 - ps), 29491), lv;
-                b = mulq15(b, 2 * Q15 - b);
-                b = mulq15(b, 2 * Q15 - b);
-                dd = 22938 + mulq15(dm, 8847);                 /* 0.7 + d 0.27 */
+        dr_string(v, first, ps, per, ex, o, a, n, single);
+        if (!single) {                                         /* SYMPATHETIC: the others hear only the first */
+            int32_t amt_s = mulq15(Q15 / 2 - absi(Q15 / 2 - ps), 29491);
+            int32_t b2 = 0, dd_s = 0;
+            for (i = 0; i < n; i++)
+                ex[i] = dr_sympa_input(o[i] - a[i]);           /* 0.2 / 4 */
+            if (refresh) {
+                int32_t b_s = mulq15(br, 2 * Q15 - br);
+                b_s = mulq15(b_s, 2 * Q15 - b_s);
+                b2 = mulq15(b_s, b_s);
+                dd_s = 22938 + mulq15(dm, 8847);               /* 0.7 + d 0.27 */
+                v->glide_k = exp2_q16((b_s - Q15) * 6);       /* glide: 2^(3 (b - 1)) */
+            }
+            for (k = 1; k < DR_NSTR; k++) {
+                dr_str_t *s = &v->s[k];
+                int32_t lv, pp, tgt;
                 s->lfo += LFO[k];
                 lv = sin_ph(s->lfo + 0x40000000u);
-                pp = clampi(ps + mulq15(lv, amt), 0, Q15);
-                src = sy;
-                tgt = s->delay + (int32_t)(((int64_t)(per - s->delay) * exp2_q16((b - Q15) * 6)) >> 16);   /* glide: 2^(3 (b - 1)) */
-            } else
-                tgt = per;
-            dd += (int32_t)(k * (uint32_t)(31130 - dd) / DR_NSTR);
-            dr_coef(&c, tgt, inc, b, dd, pp, 0);
-            dr_string(v, s, &c, tgt, src, o, a, n, 0);
-            if (!k)                                            /* the others: driven by the first's sound */
-                for (i = 0; i < n; i++)
-                    sy[i] = (o[i] - a[i]) / 20;                /* 0.2 / 4 */
+                pp = clampi(ps + mulq15(lv, amt_s), 0, Q15);
+                tgt = s->delay + (int32_t)(((int64_t)(s->per - s->delay) * v->glide_k) >> 16);
+                if (refresh) {
+                    int32_t dd = dd_s + (int32_t)(k * (uint32_t)(31130 - dd_s) / DR_NSTR);
+                    dr_coef(&s->sc, tgt, s->inc, b2, dd);
+                } else if (tgt != s->delay)
+                    s->sc.c = dr_loss(&s->sc, tgt);
+                dr_string(v, s, pp, tgt, ex, o, a, n, 0);
+            }
+        }
+        if (refresh) {                                         /* publish keys after all strings finish */
+            v->tuned_st = (uint16_t)(st + 1);
+            v->c_br = (uint16_t)br;
+            v->c_dm = (uint16_t)dm;
         }
     }
     for (i = 0; i < n; i++) {
