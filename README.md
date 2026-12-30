@@ -423,8 +423,8 @@ more than FM, and the effects add to it. Hold **SHIFT + black key 7** (the 5th b
   85 %. Above it, the FM-1 lets the quietest tails go, and then notes, to keep the sound going without gaps.
 - **HEAVIEST**: the four processes using the most, the heaviest first, each as a share of one core's time: a
   track's engine (**T3 CALIGULA**: its voices together), a track's effects (**T1 EFFECTS**: its envelope, filter,
-  granulator, crush, distortion and sends) or the master **DELAY REVERB**. The voices are spread over the FM-1's two
-  cores, so the shares can add up to more than the load.
+  granulator, crush, distortion and sends) or the master **DELAY REVERB**. The voices and the tracks' effects are spread
+  over the FM-1's two cores, so the shares can add up to more than the load.
 
 When the load nears the red mark, the top of the list shows what to change: fewer notes on that track, a lighter
 engine, or less of its effects.
@@ -866,7 +866,8 @@ organism per track, which costs the same however many notes it plays.
 
 Each note costs a share of the audio block, here called points: 100 points is one block's full time on one of the
 chip's two cores. The chart shows each engine's cost per note, from its lightest family to its heaviest, measured
-on the FM-1 with Tonitor build 71. CALIGULA and RUSSOLO are charged per track.
+on the FM-1 with Tonitor build 71. CALIGULA and RUSSOLO are charged per track. Build 77 takes less processing, so
+the figures here are on the high side for it, DRUID's most of all.
 
 <img src="docs/assets/engine-load.svg" alt="Cost per note by engine: RUSSOLO 2–3 points per track, FM 1–6, OBRADOR 7–13, ANIMA 8–13, BAYAREA 9–11, DRUID 9–16 (HARP and DRONE 26–28), HIVE 15–21, CALIGULA 18–23 per track" width="760">
 
@@ -897,7 +898,7 @@ playing, up to about **80**, because each track's mixing and effects take their 
 | ANIMA FOG, 12 notes | about 150 | overloaded: three notes shed |
 
 The load here is the share of each block's time the audio takes on the first core, with the second core taking
-part of the voices. The rest of the time goes to the keys, the screen and USB.
+part of the voices and of the tracks' effects. The rest of the time goes to the keys, the screen and USB.
 
 ### When the load is too high
 
@@ -969,7 +970,7 @@ loopers, sessions and screen code on the computer, and the browser installer aga
 
 `firmware/src/tonitor.c` is the single compilation unit: `fm.c` (FM, around msfa's `fm6_core.c`),
 `anima.c` (ANIMA), `cal.c` (CALIGULA), `russolo.c` (RUSSOLO), `druid.c` (DRUID), `bayarea.c` (BAYAREA), `hive.c` (HIVE), `gran.c` (the granulator), `reverb.c`, `layers.c` (the six tracks,
-the loopers, the mix; each block the voices, the organisms and the master effects are dealt to the FM-1's two cores, `audio_worker.h` and `hal/fm1_multicore.h`), `ui.c` (panel and screen), `sessions.c`, `gfx.c`, `dsp.h` (fixed-point helpers),
+the loopers, the mix; each block the voices, the organisms, the tracks' effects and the master effects are dealt to the FM-1's two cores, `audio_worker.h` and `hal/fm1_multicore.h`), `ui.c` (panel and screen), `sessions.c`, `gfx.c`, `dsp.h` (fixed-point helpers),
 `main.c` (boot, interrupts). Based on Felucca and earlier open FM-1 firmware work: `firmware/hal/`, `firmware/loader/`,
 `usb.c`, `ota.c`, `recovery.c`, `lcd.c`, `libc.c`, the build checks and the installer. The website and the
 browser installer are in `docs/` (served by GitHub Pages); `tools/make_site.py` builds its pages from `site/` (home, install), this README (the manual) and `CHANGELOG.md` and publishes `build/tonitor.fwsc` for the installer.

@@ -1,5 +1,18 @@
 # Changelog
 
+## Build 77
+
+Changed
+- The audio takes less processing, so busy sessions on all six tracks have more headroom before tails and notes are
+  let go. DRUID, RUSSOLO and FM gain the most; the granulator and the delay are lighter too. Contributed by
+  @mavericm1 (pull request 24).
+- Each track's effects (filter, granulator, crush, distortion) are now shared between the FM-1's two cores, as the
+  voices already were.
+- The delay and the reverb each rest when they have nothing to play, instead of only when both are silent.
+
+Fixed
+- Granulator: some grains played backwards could start at a wrong place in the sound.
+
 ## Build 76
 
 Added
