@@ -2,11 +2,30 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* The few libc routines the compiler may call implicitly (struct copies,
  * zeroing). Freestanding: no other libc. */
+#if defined(__GNUC__) || defined(__clang__)
+/* Like byte accesses, these word loads and stores may alias any object. */
+typedef uint32_t __attribute__((__may_alias__)) libc_u32;
+#endif
+
 void *memset(void *d, int c, unsigned n)
 {
     unsigned char *p = d;
+    unsigned char b = (unsigned char)c;
+#if defined(__GNUC__) || defined(__clang__)
+    if (n >= 8u && (((uintptr_t)p & 3u) == 0u)) {
+        uint32_t w = (uint32_t)b;
+        libc_u32 *wp = d;
+        w |= w << 8;
+        w |= w << 16;
+        while (n >= 4u) {
+            *wp++ = w;
+            n -= 4u;
+        }
+        p = (unsigned char *)wp;
+    }
+#endif
     while (n--)
-        *p++ = (unsigned char)c;
+        *p++ = b;
     return d;
 }
 
@@ -14,6 +33,18 @@ void *memcpy(void *d, const void *s, unsigned n)
 {
     unsigned char *p = d;
     const unsigned char *q = s;
+#if defined(__GNUC__) || defined(__clang__)
+    if (n >= 8u && ((((uintptr_t)p | (uintptr_t)q) & 3u) == 0u)) {
+        libc_u32 *wp = d;
+        const libc_u32 *wq = s;
+        while (n >= 4u) {
+            *wp++ = *wq++;
+            n -= 4u;
+        }
+        p = (unsigned char *)wp;
+        q = (const unsigned char *)wq;
+    }
+#endif
     while (n--)
         *p++ = *q++;
     return d;

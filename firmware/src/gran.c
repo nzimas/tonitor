@@ -114,8 +114,8 @@ static void gran_init(void)
     }
 }
 
-/* a grain, now: from the knob's v (-FLT .. ; a = |v| in Q15), into slot s */
-static void gran_spawn(gran_t *g, int32_t v, int32_t a, uint32_t len, int32_t scat, int32_t norm)
+/* a grain, now: from the knob's v (-FLT .. ; a = |v| in Q15), at write head w */
+static void gran_spawn(gran_t *g, uint32_t w, int32_t v, int32_t a, uint32_t len, int32_t scat, int32_t norm)
 {
     grain_t *gr = 0;
     uint32_t k, back, need, dmax;
@@ -145,7 +145,11 @@ static void gran_spawn(gran_t *g, int32_t v, int32_t a, uint32_t len, int32_t sc
     need = rev ? 4u : (r_q16 > Q16 ? (uint32_t)(((uint64_t)len * (uint32_t)(inc - Q16 / 2)) >> 16) + 8u : 8u);
     /* .. and not so far back that the write head comes round to it: a reversed grain goes away from it, a slow
      * one falls behind it */
-    dmax = GR_N - 64u - (rev ? back + len / 2u : inc < Q16 / 2 ? (uint32_t)(((uint64_t)len * (uint32_t)(Q16 / 2 - inc)) >> 16) : 0u);
+    uint32_t margin = rev ? back + len / 2u
+                          : inc < Q16 / 2 ? (uint32_t)(((uint64_t)len * (uint32_t)(Q16 / 2 - inc)) >> 16) : 0u;
+    if (margin >= GR_N - 64u)
+        return;
+    dmax = GR_N - 64u - margin;
     if (need + 16u > dmax)
         return;
     delay = (int32_t)need + mulq15(rnd_q15(&g->r), mulq15(scat, (int32_t)(dmax - need)));
@@ -153,7 +157,7 @@ static void gran_spawn(gran_t *g, int32_t v, int32_t a, uint32_t len, int32_t sc
         start = g->stut_pos;
         g->stut_left--;
     } else {
-        start = (int32_t)g->w - delay;
+        start = (int32_t)w - delay;
         if (start < 0)
             start += GR_N;
         if (v > 0 && rnd_q15(&g->r) < mulq15(a, LV(0.01) * g->stut)) {
@@ -176,12 +180,17 @@ static void gran_spawn(gran_t *g, int32_t v, int32_t a, uint32_t len, int32_t sc
 }
 
 /* one block of layer l's granulator over x (in place); v the knob (-FLT_MAX .. FLT_MAX) */
-static void gran_block(uint32_t l, int32_t *x, uint32_t n, int32_t v, int any)
+static __attribute__((noinline)) void gran_block(uint32_t l, int32_t *x, uint32_t n, int32_t v, int any)
 {
     gran_t *g = &gran[l];
     int32_t a = (v < 0 ? -v : v) * (Q15 / FLT_MAX), amt1 = a * 2 > Q15 ? Q15 : a * 2, da;
     int32_t len_ms, int_ms, jit, scat, fb = 0, lpk = 0, crush = 0, overlap, norm;   /* lpk: the darkening's Hz */
     svf_c dc;
+    svf_t dark;
+    uint8_t *mem, odd, frozen;
+    uint32_t w;
+    int32_t half, last, amt, next, hold, hold_n;
+    int full;
     uint32_t i, k, len, interval, k2;
     if (any)
         g->tail = GR_TAIL;
@@ -189,6 +198,40 @@ static void gran_block(uint32_t l, int32_t *x, uint32_t n, int32_t v, int any)
         g->tail--;
     /* the drift: a slow wander of size and place (the dark side mostly) */
     g->drift += g->drift_inc;
+    if (!v && !g->amt) {                                 /* off: keep the buffer listening, skip grain math */
+        if (g->frozen) {
+            g->freeze_left--;
+            g->frozen = 0;
+        }
+        g->last = 0;
+        if (!g->frozen) {
+            mem = gr_mem[l];
+            w = g->w;
+            if (!g->odd) {
+                for (i = 0; i + 1u < n; i += 2u) {
+                    mem[w] = gr_enc((x[i] + x[i + 1u]) >> 1);
+                    if (++w >= GR_N)
+                        w = 0;
+                }
+                if (n & 1u) {
+                    g->half = x[n - 1u];
+                    g->odd = 1;
+                }
+            } else {
+                for (i = 0; i < n; i++) {
+                    if (g->odd) {
+                        mem[w] = gr_enc((g->half + x[i]) >> 1);
+                        if (++w >= GR_N)
+                            w = 0;
+                    } else
+                        g->half = x[i];
+                    g->odd ^= 1u;
+                }
+            }
+            g->w = w;
+        }
+        return;
+    }
     if (v < 0) {                                         /* dark */
         int32_t dr = sin_ph(g->drift);
         len_ms = 60 + mulq15(a, 340);
@@ -230,75 +273,237 @@ static void gran_block(uint32_t l, int32_t *x, uint32_t n, int32_t v, int any)
         norm = mulq15(norm, Q15 + a + (a >> 2));
     if (lpk)
         svf_coef(&dc, clampi(lpk, 200, 18000), 2896);
-    da = (amt1 - g->amt) / (int32_t)n;
-    for (i = 0; i < n; i++) {
-        int32_t in = x[i], sum = 0, wet;
-        /* the buffer listens (unless frozen), with the grains fed back */
-        if (!g->frozen) {
-            int32_t s = in + mulq15(g->last, fb);
-            if (g->odd) {
-                gr_mem[l][g->w] = gr_enc((g->half + s) >> 1);
-                if (++g->w >= GR_N)
-                    g->w = 0;
-            } else
-                g->half = s;
-            g->odd ^= 1u;
-        }
-        g->amt += da;
-        if (!g->amt && !amt1) {
-            g->last = 0;
-            continue;                                    /* off: the layer as it is */
-        }
-        if (--g->next <= 0 && v) {                       /* the next grain */
-            int32_t j = mulq15(rnd_bi(&g->r), jit);
-            gran_spawn(g, v, a, len, scat, norm);
-            g->next = (int32_t)interval + mulq15((int32_t)interval, j);
-            if (g->next < 8)
-                g->next = 8;
-        }
-        for (k = 0; k < GR_MAXG; k++) {
-            grain_t *gr = &g->g[k];
-            int32_t p, f, s0, s1, w, t;
-            uint32_t i0, i1, was;
-            if (!gr->on)
-                continue;
-            p = gr->pos;
-            i0 = (uint32_t)p >> 16;
-            i1 = i0 + 1u >= GR_N ? 0u : i0 + 1u;
-            f = (p & 0xFFFF) >> 1;
-            s0 = gr_dec(gr_mem[l][i0]);
-            s1 = gr_dec(gr_mem[l][i1]);
-            t = (int32_t)(gr->wph >> 17);                /* 0 .. Q15 through the grain */
-            if (gr->shape == 1)                          /* percussive: a quick rise, a fall */
-                w = t < 2048 ? t * 16 : mulq15(Q15 - t, Q15 - t);
-            else if (gr->shape == 2)                     /* swell: a slow rise, a quick fall */
-                w = t > 30720 ? (Q15 - t) * 16 : mulq15(t, t);
-            else {                                       /* Hann */
-                w = sin_ph(gr->wph >> 1);
-                w = mulq15(w, w);
+    mem = gr_mem[l];
+    w = g->w;
+    half = g->half;
+    odd = g->odd;
+    frozen = g->frozen;
+    last = g->last;
+    next = g->next;
+    dark = g->dark;
+    hold = g->hold;
+    hold_n = g->hold_n;
+    amt = g->amt;
+    da = (amt1 - amt) / (int32_t)n;
+    full = amt == Q15 && !da;
+    {
+        int fast = next > (int32_t)n && v && n <= CTL;
+        if (fast && !frozen) {
+            uint32_t nwrite = (n + odd) >> 1;
+            if (nwrite) {
+                for (k = 0; k < GR_MAXG; k++) {
+                    const grain_t *gr = &g->g[k];
+                    uint32_t lo, span, d;
+                    if (!gr->on)
+                        continue;
+                    if (gr->inc >= 0) {
+                        lo = (uint32_t)gr->pos >> 16;
+                        span = ((((uint32_t)gr->pos & 0xFFFFu) + (uint32_t)gr->inc * (n - 1u)) >> 16) + 1u;
+                    } else {
+                        int32_t p_lo = gr->pos - (int32_t)((uint32_t)(-gr->inc) * (n - 1u));
+                        uint32_t p0_i = (uint32_t)gr->pos >> 16;
+                        if (p_lo < 0)
+                            p_lo += (int32_t)(GR_N << 16);
+                        lo = (uint32_t)p_lo >> 16;
+                        span = (p0_i >= lo ? p0_i - lo : p0_i + GR_N - lo) + 1u;
+                    }
+                    d = lo >= w ? lo - w : lo + GR_N - w;
+                    if (d < nwrite || d + span >= GR_N) {
+                        fast = 0;
+                        break;
+                    }
+                }
             }
-            sum += mulq15(mulq15(s0 + (((s1 - s0) * f) >> 15), w), gr->gain);
-            p += gr->inc;
-            if (p < 0)
-                p += (int32_t)(GR_N << 16);
-            else if (p >= (int32_t)(GR_N << 16))
-                p -= (int32_t)(GR_N << 16);
-            gr->pos = p;
-            was = gr->wph;
-            gr->wph += gr->winc;
-            if (gr->wph < was)
-                gr->on = 0;
         }
-        wet = lpk ? svf_run(&g->dark, &dc, sum, 1) : sum;   /* darkened (the dark side) */
-        if (crush) {
-            if (g->hold_n-- <= 0) {
-                g->hold = wet;
-                g->hold_n = crush;
+        if (fast) {
+            int32_t sum[CTL];
+            for (i = 0; i < n; i++)
+                sum[i] = 0;
+            for (k = 0; k < GR_MAXG; k++) {
+                grain_t *gr = &g->g[k];
+                int32_t p, inc, gain;
+                uint32_t wph, winc;
+                uint8_t shape;
+                if (!gr->on)
+                    continue;
+                p = gr->pos;
+                inc = gr->inc;
+                wph = gr->wph;
+                winc = gr->winc;
+                gain = gr->gain;
+                shape = gr->shape;
+                if (shape == 1u) {
+                    for (i = 0; i < n; i++) {
+                        uint32_t i0 = (uint32_t)p >> 16;
+                        uint32_t i1 = i0 + 1u >= GR_N ? 0u : i0 + 1u;
+                        int32_t s0 = gr_dec(mem[i0]), s1 = gr_dec(mem[i1]);
+                        int32_t f = (p & 0xFFFF) >> 1;
+                        int32_t t = (int32_t)(wph >> 17);
+                        int32_t win = t < 2048 ? t * 16 : mulq15(Q15 - t, Q15 - t);
+                        uint32_t nw = wph + winc;
+                        sum[i] += mulq15(mulq15(s0 + (((s1 - s0) * f) >> 15), win), gain);
+                        p += inc;
+                        if (p < 0)
+                            p += (int32_t)(GR_N << 16);
+                        else if (p >= (int32_t)(GR_N << 16))
+                            p -= (int32_t)(GR_N << 16);
+                        wph = nw;
+                        if (nw < winc) {
+                            gr->on = 0;
+                            break;
+                        }
+                    }
+                } else if (shape == 2u) {
+                    for (i = 0; i < n; i++) {
+                        uint32_t i0 = (uint32_t)p >> 16;
+                        uint32_t i1 = i0 + 1u >= GR_N ? 0u : i0 + 1u;
+                        int32_t s0 = gr_dec(mem[i0]), s1 = gr_dec(mem[i1]);
+                        int32_t f = (p & 0xFFFF) >> 1;
+                        int32_t t = (int32_t)(wph >> 17);
+                        int32_t win = t > 30720 ? (Q15 - t) * 16 : mulq15(t, t);
+                        uint32_t nw = wph + winc;
+                        sum[i] += mulq15(mulq15(s0 + (((s1 - s0) * f) >> 15), win), gain);
+                        p += inc;
+                        if (p < 0)
+                            p += (int32_t)(GR_N << 16);
+                        else if (p >= (int32_t)(GR_N << 16))
+                            p -= (int32_t)(GR_N << 16);
+                        wph = nw;
+                        if (nw < winc) {
+                            gr->on = 0;
+                            break;
+                        }
+                    }
+                } else {
+                    for (i = 0; i < n; i++) {
+                        uint32_t i0 = (uint32_t)p >> 16;
+                        uint32_t i1 = i0 + 1u >= GR_N ? 0u : i0 + 1u;
+                        int32_t s0 = gr_dec(mem[i0]), s1 = gr_dec(mem[i1]);
+                        int32_t f = (p & 0xFFFF) >> 1;
+                        int32_t win = sin_ph(wph >> 1);
+                        uint32_t nw = wph + winc;
+                        win = mulq15(win, win);
+                        sum[i] += mulq15(mulq15(s0 + (((s1 - s0) * f) >> 15), win), gain);
+                        p += inc;
+                        if (p < 0)
+                            p += (int32_t)(GR_N << 16);
+                        else if (p >= (int32_t)(GR_N << 16))
+                            p -= (int32_t)(GR_N << 16);
+                        wph = nw;
+                        if (nw < winc) {
+                            gr->on = 0;
+                            break;
+                        }
+                    }
+                }
+                gr->pos = p;
+                gr->wph = wph;
             }
-            wet = g->hold;
+            next -= (int32_t)n;
+            for (i = 0; i < n; i++) {
+                int32_t in = x[i], wet;
+                if (!frozen) {
+                    int32_t s = fb ? in + mulq15(last, fb) : in;
+                    if (odd) {
+                        mem[w] = gr_enc((half + s) >> 1);
+                        if (++w >= GR_N)
+                            w = 0;
+                    } else
+                        half = s;
+                    odd ^= 1u;
+                }
+                amt += da;
+                wet = lpk ? svf_run(&dark, &dc, sum[i], 1) : sum[i];
+                if (crush) {
+                    if (hold_n-- <= 0) {
+                        hold = wet;
+                        hold_n = crush;
+                    }
+                    wet = hold;
+                }
+                last = wet;
+                x[i] = full ? wet : in + mulq15(wet - in, amt);
+            }
+        } else {
+            for (i = 0; i < n; i++) {
+                int32_t in = x[i], sum = 0, wet;
+                /* the buffer listens (unless frozen), with the grains fed back */
+                if (!frozen) {
+                    int32_t s = fb ? in + mulq15(last, fb) : in;
+                    if (odd) {
+                        mem[w] = gr_enc((half + s) >> 1);
+                        if (++w >= GR_N)
+                            w = 0;
+                    } else
+                        half = s;
+                    odd ^= 1u;
+                }
+                amt += da;
+                if (!amt && !amt1) {
+                    last = 0;
+                    continue;                                    /* off: the layer as it is */
+                }
+                if (--next <= 0 && v) {                          /* the next grain */
+                    int32_t j = mulq15(rnd_bi(&g->r), jit);
+                    gran_spawn(g, w, v, a, len, scat, norm);
+                    next = (int32_t)interval + mulq15((int32_t)interval, j);
+                    if (next < 8)
+                        next = 8;
+                }
+                for (k = 0; k < GR_MAXG; k++) {
+                    grain_t *gr = &g->g[k];
+                    int32_t p, f, s0, s1, win, t, gain;
+                    uint32_t i0, i1, wph;
+                    if (!gr->on)
+                        continue;
+                    p = gr->pos;
+                    wph = gr->wph;
+                    gain = gr->gain;
+                    i0 = (uint32_t)p >> 16;
+                    i1 = i0 + 1u >= GR_N ? 0u : i0 + 1u;
+                    f = (p & 0xFFFF) >> 1;
+                    s0 = gr_dec(mem[i0]);
+                    s1 = gr_dec(mem[i1]);
+                    t = (int32_t)(wph >> 17);                    /* 0 .. Q15 through the grain */
+                    if (gr->shape == 1)                          /* percussive: a quick rise, a fall */
+                        win = t < 2048 ? t * 16 : mulq15(Q15 - t, Q15 - t);
+                    else if (gr->shape == 2)                     /* swell: a slow rise, a quick fall */
+                        win = t > 30720 ? (Q15 - t) * 16 : mulq15(t, t);
+                    else {                                       /* Hann */
+                        win = sin_ph(wph >> 1);
+                        win = mulq15(win, win);
+                    }
+                    sum += mulq15(mulq15(s0 + (((s1 - s0) * f) >> 15), win), gain);
+                    p += gr->inc;
+                    if (p < 0)
+                        p += (int32_t)(GR_N << 16);
+                    else if (p >= (int32_t)(GR_N << 16))
+                        p -= (int32_t)(GR_N << 16);
+                    gr->pos = p;
+                    gr->wph = wph + gr->winc;
+                    if (gr->wph < wph)
+                        gr->on = 0;
+                }
+                wet = lpk ? svf_run(&dark, &dc, sum, 1) : sum;   /* darkened (the dark side) */
+                if (crush) {
+                    if (hold_n-- <= 0) {
+                        hold = wet;
+                        hold_n = crush;
+                    }
+                    wet = hold;
+                }
+                last = wet;
+                x[i] = full ? wet : in + mulq15(wet - in, amt);
+            }
         }
-        g->last = wet;
-        x[i] = in + mulq15(wet - in, g->amt);
     }
+    g->w = w;
+    g->half = half;
+    g->odd = odd;
+    g->last = last;
+    g->next = next;
+    g->dark = dark;
+    g->hold = hold;
+    g->hold_n = hold_n;
     g->amt = amt1;
 }

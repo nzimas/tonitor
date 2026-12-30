@@ -167,29 +167,21 @@ static int16_t an_cache[AN_CACHE_N][AN_TSIZE + 1u] POOL;
 static uint16_t an_cache_tag[AN_CACHE_N];       /* the table x AN_LEVELS + its level, + 1 (0: empty) */
 static uint32_t an_cache_used[AN_CACHE_N];      /* the block it was last asked for */
 static uint32_t an_cache_now;                   /* the ISR's block (+ 1) while it renders; 0 elsewhere */
-static uint16_t an_cache_wish;                  /* a table missed in this block (its tag), copied in after */
-/* a table, from RAM if it is there; else from the flash, and wished for (two cores may render ANIMA voices at
- * once: they only read the cache; CPU0 copies a table in after both are done, an_cache_fill) */
-static FAST const int16_t *an_tab(uint32_t k, uint32_t inc)
-{
-    uint32_t lv = inc < AN_INC_200 ? 0u : inc < AN_INC_600 ? 1u : inc < AN_INC_2000 ? 2u : 3u, tag = k * AN_LEVELS + lv + 1u;
-    uint32_t i;
-    if (!an_cache_now)
-        return &AN_WT[(tag - 1u) * (AN_TSIZE + 1u)];
-    for (i = 0; i < AN_CACHE_N; i++)
-        if (an_cache_tag[i] == tag) {
-            an_cache_used[i] = an_cache_now;
-            return an_cache[i];
-        }
-    an_cache_wish = (uint16_t)tag;
-    return &AN_WT[(tag - 1u) * (AN_TSIZE + 1u)];
-}
+typedef struct an_voice_s an_voice_t;
+/* a table, from RAM if it is there; else from the flash, and wished for into the voice's own metadata (no
+ * shared writes during dual-core rendering: CPU0 merges hits and fills one miss in an_cache_commit after join) */
+static FAST const int16_t *an_tab(an_voice_t *v, uint32_t k, uint32_t inc);
 static __typeof__(&an_tab) volatile an_tab_fp = an_tab;   /* (the flash's way into the RAM code) */
-static void an_cache_fill(void)                 /* the table wished for this block copied in (one a block) */
+static void an_cache_commit(uint32_t hits, uint32_t tag)   /* CPU0 after join: update LRU & copy one missed table */
 {
-    uint32_t i, room = AN_CACHE_N, tag = an_cache_wish;
-    an_cache_wish = 0;
-    if (!tag || !an_cache_now)
+    uint32_t i, room = AN_CACHE_N;
+    if (!an_cache_now)
+        return;
+    if (hits)
+        for (i = 0; i < AN_CACHE_N; i++)
+            if ((hits >> i) & 1u)
+                an_cache_used[i] = an_cache_now;
+    if (!tag)
         return;
     for (i = 0; i < AN_CACHE_N; i++) {
         if (an_cache_tag[i] == tag)
@@ -229,7 +221,7 @@ typedef struct {
     uint8_t on;
 } an_grain;
 
-typedef struct {
+struct an_voice_s {
     /* the note */
     uint32_t inc, incB, incM, incStack[4];
     int32_t stackGain[4];
@@ -269,14 +261,32 @@ typedef struct {
     int32_t level;                /* Q28 */
     rnd_t rnd, motion;
     uint8_t live;
+    uint8_t cuse;                /* (padding hole after live: bits 0..2 use ANGLE/DIST/AGE) */
     int32_t ktmul;               /* the filter's keyboard tracking for this note, Q16 */
     int8_t mac[NMAC];            /* EDIT's macros (layers.c sets them each block; 0: the design as drawn) */
     uint8_t res_on, shp_on;      /* the comb and the shaper, the design's or brought in by a macro */
+    uint16_t cache_hits;         /* (2-byte hole: bitmask of an_cache slots hit this block) */
     const int16_t *tA, *tB, *tFM, *tAM, *tM[4];   /* this block's wavetables (an_tab) */
     int32_t hprev;               /* (AN_HALF: the last half-rate sample, the line to the next starts there) */
     uint8_t env_hold;            /* the track's own envelope shapes it: its own held at full */
     uint8_t am_on;               /* the tremolo: the design's, or brought in by MOTION */
-} an_voice_t;
+    uint16_t cache_wish;         /* (2-byte hole: last cache tag missed this block) */
+};
+
+static FAST const int16_t *an_tab(an_voice_t *v, uint32_t k, uint32_t inc)
+{
+    uint32_t lv = inc < AN_INC_200 ? 0u : inc < AN_INC_600 ? 1u : inc < AN_INC_2000 ? 2u : 3u, tag = k * AN_LEVELS + lv + 1u;
+    uint32_t i;
+    if (!an_cache_now)
+        return &AN_WT[(tag - 1u) * (AN_TSIZE + 1u)];
+    for (i = 0; i < AN_CACHE_N; i++)
+        if (an_cache_tag[i] == tag) {
+            v->cache_hits |= (uint16_t)(1u << i);
+            return an_cache[i];
+        }
+    v->cache_wish = (uint16_t)tag;
+    return &AN_WT[(tag - 1u) * (AN_TSIZE + 1u)];
+}
 
 /* ------------------------------------------------------ the envelope --- */
 enum { EN_IDLE, EN_ATT, EN_HOLD, EN_DEC, EN_SUS, EN_REL };
@@ -544,6 +554,21 @@ static void an_note_on(an_voice_t *v, const an_design_t *d, uint32_t inc, int fr
     v->resDelay = (int32_t)udiv64_32(1u << 16, 0, inc);   /* 2^48 / inc = FS / hz samples, Q16 */
     v->resDelay = clampi(v->resDelay, 2 << 16, (int32_t)(AN_RES_N - 4u) << 16);
     an_env_times(v, d);
+    {   /* record which expensive per-block controllers (ANGLE/DIST/AGE) active voice maps actually reference */
+        uint8_t cu = 0;
+#define AN_CU(m) do { uint32_t _s = (m).src; if (_s == AS_ANGLE) cu |= 1u; else if (_s == AS_DIST) cu |= 2u; else if (_s == AS_AGE) cu |= 4u; } while (0)
+        AN_CU(d->amp);
+        if (d->oscA) AN_CU(d->levelA);
+        if (d->oscB) AN_CU(d->levelB);
+        if (d->fm) { AN_CU(d->levelFM); AN_CU(d->fmIndex); }
+        if (d->multi) AN_CU(d->levelMulti);
+        if (d->gran) { AN_CU(d->levelGran); AN_CU(d->granRate); AN_CU(d->granLen); }
+        if (d->noise) { AN_CU(d->levelNoise); if (d->noise > 1) AN_CU(d->noiseCut); }
+        if (d->filter) { AN_CU(d->cutoff); AN_CU(d->q); }
+        if (d->ampMod) { AN_CU(d->amRate); AN_CU(d->amDepth); }
+#undef AN_CU
+        v->cuse = cu;
+    }
     v->est = EN_ATT;
     v->et = 0;
     an_land(v, d, &v->f, 0);
@@ -611,10 +636,8 @@ static void an_control(an_voice_t *v, const an_design_t *d)
     uint32_t role;
     {   /* the knobs' turn, felt early: the square root of it (a quarter of the way: half the change) */
         uint32_t j;
-        for (j = 0; j < NMAC; j++) {
-            int32_t m = v->mac[j], a = m < 0 ? -m : m, r = (int32_t)isqrt32((uint32_t)(a * MAC_MAX));
-            mac[j] = (int8_t)(m < 0 ? -r : r);
-        }
+        for (j = 0; j < NMAC; j++)
+            mac[j] = mac_feel(v->mac[j]);
     }
     role = mac[1] ? an_mac_role(d) : AR_DRIVE;
     int32_t pace = mac[3] ? mulq16(d->motionScale, an_mac_exp(mac[3], R16(2.0))) : d->motionScale;
@@ -667,33 +690,42 @@ static void an_control(an_voice_t *v, const an_design_t *d)
         hardest = f->size;
         fastest = f->speed;
     }
-    dx = f->x - Q15 / 2;
-    dy = f->y - Q15 / 2;
-    c[AS_CONST] = Q15;
-    c[AS_X] = f->x;
-    c[AS_Y] = Q15 - f->y;
-    c[AS_SIZE] = f->size;
-    c[AS_SPEED] = f->speed;
-    c[AS_ANGLE] = an_angle(dx, dy);
-    c[AS_DIST] = clampi(((int32_t)isqrt32((uint32_t)(dx * dx + dy * dy)) * 46341) >> 15, 0, Q15);   /* / 0.7071 */
-    c[AS_AGE] = Q15 / 2 - (an_cosr(mulq16(f->t, R16(0.27318))) >> 1);   /* 2 pi / 23 s */
-    c[AS_GX] = gx;
-    c[AS_GY] = Q15 - gy;
-    c[AS_COUNT] = v->countSmooth;
-    c[AS_LFO1] = l1;
-    c[AS_LFO2] = l2;
-    v->lA = an_at(&d->levelA, c);
-    v->lB = an_at(&d->levelB, c);
-    v->lFM = an_at(&d->levelFM, c);
-    v->lMulti = an_at(&d->levelMulti, c);
-    v->lGran = an_at(&d->levelGran, c);
-    v->lNoise = an_at(&d->levelNoise, c);
-    v->index = clampi(an_at(&d->fmIndex, c), 0, IX(12.0));
-    v->gRate8 = clampi(an_at(&d->granRate, c), H8(0.5), H8(200.0));
-    v->gLen4 = clampi(an_at(&d->granLen, c), MS4(4.0), MS4(400.0));
-    v->amRate8 = clampi(an_at(&d->amRate, c), H8(0.1), H8(40.0));
-    v->amDepth = clampi(an_at(&d->amDepth, c), 0, Q15);
-    if (mac[0]) {                                    /* TONE: the FM's brightness with the filters */
+    {
+        uint8_t cu = v->cuse;
+        dx = f->x - Q15 / 2;
+        dy = f->y - Q15 / 2;
+        c[AS_CONST] = Q15;
+        c[AS_X] = f->x;
+        c[AS_Y] = Q15 - f->y;
+        c[AS_SIZE] = f->size;
+        c[AS_SPEED] = f->speed;
+        c[AS_ANGLE] = (cu & 1u) ? an_angle(dx, dy) : 0;
+        c[AS_DIST] = (cu & 2u) ? clampi(((int32_t)isqrt32((uint32_t)(dx * dx + dy * dy)) * 46341) >> 15, 0, Q15) : 0;   /* / 0.7071 */
+        c[AS_AGE] = (cu & 4u) ? Q15 / 2 - (an_cosr(mulq16(f->t, R16(0.27318))) >> 1) : 0;   /* 2 pi / 23 s */
+        c[AS_GX] = gx;
+        c[AS_GY] = Q15 - gy;
+        c[AS_COUNT] = v->countSmooth;
+        c[AS_LFO1] = l1;
+        c[AS_LFO2] = l2;
+    }
+    v->lA = d->oscA ? an_at(&d->levelA, c) : 0;
+    v->lB = d->oscB ? an_at(&d->levelB, c) : 0;
+    v->lFM = d->fm ? an_at(&d->levelFM, c) : 0;
+    v->lMulti = d->multi ? an_at(&d->levelMulti, c) : 0;
+    v->lGran = d->gran ? an_at(&d->levelGran, c) : 0;
+    v->lNoise = d->noise ? an_at(&d->levelNoise, c) : 0;
+    v->index = d->fm ? clampi(an_at(&d->fmIndex, c), 0, IX(12.0)) : 0;
+    if (d->gran) {
+        v->gRate8 = clampi(an_at(&d->granRate, c), H8(0.5), H8(200.0));
+        v->gLen4 = clampi(an_at(&d->granLen, c), MS4(4.0), MS4(400.0));
+    } else
+        v->gRate8 = v->gLen4 = 0;
+    if (d->ampMod) {
+        v->amRate8 = clampi(an_at(&d->amRate, c), H8(0.1), H8(40.0));
+        v->amDepth = clampi(an_at(&d->amDepth, c), 0, Q15);
+    } else
+        v->amRate8 = v->amDepth = 0;
+    if (mac[0] && d->fm) {                           /* TONE: the FM's brightness with the filters */
         v->index = clampi(mulq16(v->index, an_mac_exp(mac[0], R16(1.5))), 0, IX(12.0));
     }
     if (mac[1]) {                                    /* the kind's own macro: from nothing to far more */
@@ -742,7 +774,7 @@ static void an_control(an_voice_t *v, const an_design_t *d)
     if (d->noise > 1)
         AN_SVF(&v->nfiltc, tone == Q16 ? an_at(&d->noiseCut, c)
                                        : clampi((int32_t)(((int64_t)an_at(&d->noiseCut, c) * tone) >> 16), 30, 18000), IX(1.2));
-    {   /* the FM carrier's band-limit level: its frequency with the sidebands, hz (1 + index ratio) */
+    if (d->fm) {   /* the FM carrier's band-limit level: its frequency with the sidebands, hz (1 + index ratio) */
         int32_t ratio = d->golden ? R16(1.6180340) : d->fmRatio;
         uint64_t k = (uint64_t)Q16 + (uint64_t)(((int64_t)v->index * ratio) >> 12);
         uint64_t e = ((uint64_t)v->inc * k) >> 16;
@@ -796,14 +828,16 @@ static void an_control(an_voice_t *v, const an_design_t *d)
             gq = clampi(gq + mulq15(gq, mac[1] * (Q15 / MAC_MAX)), IX(0.5), IX(25.0));
         AN_SVF(&v->gfiltc, gcut, gq);
     }
-    v->resFb = clampi(an_at(&d->resFeedback, gc), 0, LV(0.95));
-    v->resMix = clampi(an_at(&d->resMix, gc), 0, Q15);
     v->res_on = (uint8_t)(d->resonator || mac[2] > 0);
-    if (mac[2] > 0) {                                /* SPACE: the comb wetter and ringing longer, or dry */
-        v->resMix = clampi(v->resMix + mac[2] * (LV(0.65) / MAC_MAX), 0, LV(0.85));
-        v->resFb = clampi(v->resFb + mac[2] * (LV(0.25) / MAC_MAX), 0, LV(0.95));
-    } else if (mac[2])
-        v->resMix = mulq15(v->resMix, (MAC_MAX + mac[2]) * (Q15 / MAC_MAX));
+    if (v->res_on) {
+        v->resFb = clampi(an_at(&d->resFeedback, gc), 0, LV(0.95));
+        v->resMix = clampi(an_at(&d->resMix, gc), 0, Q15);
+        if (mac[2] > 0) {                            /* SPACE: the comb wetter and ringing longer, or dry */
+            v->resMix = clampi(v->resMix + mac[2] * (LV(0.65) / MAC_MAX), 0, LV(0.85));
+            v->resFb = clampi(v->resFb + mac[2] * (LV(0.25) / MAC_MAX), 0, LV(0.95));
+        } else if (mac[2])
+            v->resMix = mulq15(v->resMix, (MAC_MAX + mac[2]) * (Q15 / MAC_MAX));
+    }
 }
 static __typeof__(&an_control) volatile an_control_fp = an_control;   /* (the RAM code's way into the flash) */
 
@@ -822,24 +856,46 @@ static AN_RENDER_PLACE int64_t an_samples(an_voice_t *v, const an_design_t *d, i
 {
     const uint32_t ns = (uint32_t)clampi(d->multiCount, 1, 4), grainInc = hz8_inc(v->gRate8) << AN_HALF,
                    amInc = hz8_inc(v->amRate8) << AN_HALF;
-    const int oscA = d->oscA, oscB = d->oscB, fm = d->fm, multi = d->multi, gran = d->gran && v->lGran > 0;
-    const int noise = d->noise && v->lNoise > 0 ? d->noise : 0, filter = d->filter, ampMod = v->am_on, down = d->down;
+    int oscA = d->oscA, oscB = d->oscB, fm = d->fm, multi = d->multi, ampMod = v->am_on;
+    const int gran = d->gran && v->lGran > 0;
+    const int noise = d->noise && v->lNoise > 0 ? d->noise : 0, filter = d->filter, down = d->down;
     const int shp = v->shp_on, curve = d->shaperCurve, phaser = d->phaser, gfilter = d->groupFilter, res = v->res_on;
     const int32_t lA = v->lA, lB = v->lB, lFM = v->lFM, lMulti = v->lMulti, lGran = v->lGran, lNoise = v->lNoise;
     const int32_t index = v->index, amDepth = v->amDepth, drive = v->drive, driveNorm = v->driveNorm, phA = v->phA;
     const int32_t resDelay = v->resDelay, resFb = v->resFb, resMix = v->resMix, dout = d->out, level = v->level >> 13;
+    const int32_t resFr = (int32_t)((0u - (uint32_t)resDelay) & 0xFFFFu) >> 1;
     const int32_t granSpread = d->granSpread;
     const uint32_t inc = v->inc, incB = v->incB, incM = v->incM, downInc = v->downInc;
     const int16_t *const tA = v->tA, *const tB = v->tB, *const tFM = v->tFM, *const tAM = v->tAM;
-    const svf_c fc = v->filtc, nc = v->nfiltc, gc = v->gfiltc;
     uint32_t pA = v->pA, pB = v->pB, pC = v->pC, pM = v->pM, pAM = v->pAM, grainClock = v->grainClock;
     uint32_t downAcc = v->downAcc, resPos = v->resPos, i, k;
-    int32_t downHeld = v->downHeld, phFb = v->phFb, resLp = v->resLp, ap0 = v->ap[0], ap1 = v->ap[1], ap2 = v->ap[2],
-            ap3 = v->ap[3];
-    svf_t filt = v->filt, nfilt = v->nfilt, gfilt = v->gfilt;
+    int32_t downHeld = v->downHeld, phFb = v->phFb, resLp = v->resLp;
     rnd_t rnd = v->rnd;
     int16_t *const rbuf = v->res;
     int64_t ms = 0;
+    /* enabled oscillators at zero level: advance phases once, skip wavetable reads */
+    if (oscA && !lA) {
+        pA += inc * n;
+        oscA = 0;
+    }
+    if (oscB && !lB) {
+        pB += incB * n;
+        oscB = 0;
+    }
+    if (fm && !lFM) {
+        pM += incM * n;
+        pC += inc * n;
+        fm = 0;
+    }
+    if (multi && !lMulti) {
+        for (k = 0; k < ns; k++)
+            v->pStack[k] += v->incStack[k] * n;
+        multi = 0;
+    }
+    if (ampMod && !amDepth) {
+        pAM += amInc * n;
+        ampMod = 0;
+    }
     for (i = 0; i < n; i++) {
         int32_t s = 0;
         e += de;
@@ -886,7 +942,7 @@ static AN_RENDER_PLACE int64_t an_samples(an_voice_t *v, const an_design_t *d, i
                             g->inc = w == 0 ? inc << 1 : w == 1 ? inc >> 1 : w == 2 ? inc + (inc >> 1) : inc << 2;
                         } else
                             g->inc = inc;
-                        g->tab = an_tab_fp(d->tableGran, g->inc);
+                        g->tab = an_tab_fp(v, d->tableGran, g->inc);
                         break;
                     }
             }
@@ -910,14 +966,14 @@ static AN_RENDER_PLACE int64_t an_samples(an_voice_t *v, const an_design_t *d, i
         if (noise) {
             int32_t nz = rnd_bi(&rnd);
             if (noise > 1) {
-                nz = svf_run(&nfilt, &nc, nz, noise - 1);
+                nz = svf_run(&v->nfilt, &v->nfiltc, nz, noise - 1);
                 if (noise == 3)
-                    nz <<= 1;
+                    nz *= 2;
             }
             s += mulq15(lNoise, nz);
         }
         if (filter)
-            s = svf_run(&filt, &fc, s, filter);
+            s = svf_run(&v->filt, &v->filtc, s, filter);
         if (ampMod) {
             pAM += amInc;
             s = mulq15(s, Q15 - mulq15(amDepth, Q15 / 2 - (an_rd(tAM, pAM) >> 1)));
@@ -943,28 +999,21 @@ static AN_RENDER_PLACE int64_t an_samples(an_voice_t *v, const an_design_t *d, i
             s = mulq15(y, driveNorm);
         }
         if (phaser) {
-            int32_t y = s + (phFb >> 1), o;
-            o = -mulq15(phA, y) + ap0;
-            ap0 = y + mulq15(phA, o);
-            y = o;
-            o = -mulq15(phA, y) + ap1;
-            ap1 = y + mulq15(phA, o);
-            y = o;
-            o = -mulq15(phA, y) + ap2;
-            ap2 = y + mulq15(phA, o);
-            y = o;
-            o = -mulq15(phA, y) + ap3;
-            ap3 = y + mulq15(phA, o);
-            y = o;
+            int32_t y = s + (phFb >> 1);
+            for (k = 0; k < 4u; k++) {
+                int32_t o = -mulq15(phA, y) + v->ap[k];
+                v->ap[k] = y + mulq15(phA, o);
+                y = o;
+            }
             phFb = y;
             s = mulq15(s + y, LV(0.6));
         }
         if (gfilter)
-            s = svf_run(&gfilt, &gc, s, gfilter);
+            s = svf_run(&v->gfilt, &v->gfiltc, s, gfilter);
         if (res) {
             uint32_t rp = (resPos << 16) - (uint32_t)resDelay, i0 = (rp >> 16) & (AN_RES_N - 1u);
-            int32_t fr = (int32_t)(rp & 0xFFFFu) >> 1, d0 = rbuf[i0] * 4, d1 = rbuf[(i0 + 1u) & (AN_RES_N - 1u)] * 4;
-            int32_t y = d0 + (int32_t)(((int64_t)(d1 - d0) * fr) >> 15);
+            int32_t d0 = rbuf[i0] * 4, d1 = rbuf[(i0 + 1u) & (AN_RES_N - 1u)] * 4;
+            int32_t y = d0 + (int32_t)(((int64_t)(d1 - d0) * resFr) >> 15);
             resLp += (y - resLp) >> 1;
             rbuf[resPos & (AN_RES_N - 1u)] = (int16_t)(clampi(s + mulq15(resLp, resFb), -4 * Q15, 4 * Q15 - 4) >> 2);
             resPos++;
@@ -986,13 +1035,6 @@ static AN_RENDER_PLACE int64_t an_samples(an_voice_t *v, const an_design_t *d, i
     v->resPos = resPos;
     v->phFb = phFb;
     v->resLp = resLp;
-    v->ap[0] = ap0;
-    v->ap[1] = ap1;
-    v->ap[2] = ap2;
-    v->ap[3] = ap3;
-    v->filt = filt;
-    v->nfilt = nfilt;
-    v->gfilt = gfilt;
     v->rnd = rnd;
     return ms;
 }
@@ -1009,6 +1051,8 @@ static FAST int an_render(an_voice_t *v, const an_design_t *d, int32_t *out, uin
 #if TELEMETRY
     uint32_t t0 = an_cache_now ? fm1_ticks() : 0u, t1 = 0;
 #endif
+    v->cache_hits = 0;
+    v->cache_wish = 0;
     if (!v->live)
         return 0;
     an_control_fp(v, d);
@@ -1043,21 +1087,21 @@ static FAST int an_render(an_voice_t *v, const an_design_t *d, int32_t *out, uin
 #endif
     {   /* the wavetables this block reads (the RAM copies when there are) */
         uint32_t k, ns = (uint32_t)clampi(d->multiCount, 1, 4);
-        if (d->oscA)
-            v->tA = an_tab(d->tableA, v->inc);
-        if (d->oscB)
-            v->tB = an_tab(d->tableB, v->incB);
-        if (d->fm)
-            v->tFM = an_tab(d->tableFM, v->incFMlevel);
-        if (v->am_on)
-            v->tAM = an_tab(d->tableAM, 0);
-        if (d->multi)
+        if (d->oscA && v->lA)
+            v->tA = an_tab(v, d->tableA, v->inc);
+        if (d->oscB && v->lB)
+            v->tB = an_tab(v, d->tableB, v->incB);
+        if (d->fm && v->lFM)
+            v->tFM = an_tab(v, d->tableFM, v->incFMlevel);
+        if (v->am_on && v->amDepth)
+            v->tAM = an_tab(v, d->tableAM, 0);
+        if (d->multi && v->lMulti)
             for (k = 0; k < ns; k++)
-                v->tM[k] = an_tab(d->tableMulti, v->incStack[k]);
-        if (d->gran)
+                v->tM[k] = an_tab(v, d->tableMulti, v->incStack[k]);
+        if (d->gran && v->lGran > 0)
             for (k = 0; k < 3u; k++)
                 if (v->gr[k].on)
-                    v->gr[k].tab = an_tab(d->tableGran, v->gr[k].inc);
+                    v->gr[k].tab = an_tab(v, d->tableGran, v->gr[k].inc);
     }
 #if AN_HALF
     {
@@ -1098,13 +1142,16 @@ static FAST int an_render(an_voice_t *v, const an_design_t *d, int32_t *out, uin
 #endif
     {   /* AnimaCore.h: towards 0.1 RMS over seconds, never more than nine decibels either way */
         int32_t blk = (int32_t)((ms >> 5) > 0x7FFFFFFF ? 0x7FFFFFFF : (ms >> 5)), want;
-        uint32_t root;
         v->blkms = blk;
         v->power += (blk - v->power) >> 12;
         if (v->power > 16) {
-            root = isqrt32((uint32_t)v->power);                 /* Q12 */
-            want = (int32_t)(1677722u / (root ? root : 1u));    /* 0.1 / sqrt(power), Q12 */
-            want = clampi(want, IX(0.25), IX(2.8)) << 16;       /* Q28 */
+            if (v->power < 147 * 147)
+                want = IX(2.8);
+            else if (v->power >= 1637 * 1637)
+                want = IX(0.25);
+            else
+                want = (int32_t)(1677722u / isqrt32((uint32_t)v->power));
+            want <<= 16;                                        /* Q28 */
             /* (down four times as fast as up: a resonance found by the hand is caught before it rings) */
             v->level += (want - v->level) >> (want < v->level ? 9 : 11);
         }
@@ -1425,7 +1472,7 @@ static void an_sliders(an_design_t *d, const int32_t *s)
         d->q = AC(IX(0.7));
     }
     /* tone: the filters, two octaves either way */
-    tone = (int32_t)exp2_q16(mulq15(s[0] - Q15 / 2, R16(4.0)) << 0);
+    tone = (int32_t)exp2_q16(mulq15(s[0] - Q15 / 2, R16(4.0)));
     an_scale(&d->cutoff, tone);
     an_scale(&d->groupCut, tone);
     an_scale(&d->noiseCut, tone);

@@ -1117,21 +1117,24 @@ static UAC_TAP48_PLACE void uac_tap48(const int32_t *out, uint32_t n)
         do {
             uint32_t *f = &ua_ring[((w + k++) & (UA_N - 1u)) * UAC_FW];
             int up = ph < UAC_FIR_L / 2u;
-            const int16_t *c0 = up ? UAC_FIR[ph] : &UAC_FIR[UAC_FIR_L - 1u - ph][UAC_FIR_N - 1u];
-            for (c = 0; c < uac_nch; c++) {
-                const int16_t *x = &rs.x[c][s], *cf = c0;
-                int32_t a = 1 << (UAC_FIR_Q - 1);
+            const int16_t *c0 = up ? UAC_FIR[ph] : UAC_FIR[UAC_FIR_L - 1u - ph] + UAC_FIR_N;
+            for (c = 0; c < uac_nch; c += 2u) {         /* pair of channels sharing each FIR tap load */
+                const int16_t *x0 = &rs.x[c][s], *x1 = &rs.x[c + 1u][s], *cf = c0;
+                int32_t a0 = 1 << (UAC_FIR_Q - 1), a1 = 1 << (UAC_FIR_Q - 1);
                 if (up)
-                    for (j = UAC_FIR_N; j; j--)
-                        a += *cf++ * *x++;
+                    for (j = UAC_FIR_N; j; j--) {
+                        int32_t t = *cf++;
+                        a0 += t * *x0++;
+                        a1 += t * *x1++;
+                    }
                 else
-                    for (j = UAC_FIR_N; j; j--)
-                        a += *cf-- * *x++;
-                a = (int32_t)(uint16_t)uac_s16(a >> UAC_FIR_Q);
-                if (c & 1u)
-                    f[c >> 1] |= (uint32_t)a << 16;
-                else
-                    f[c >> 1] = (uint32_t)a;
+                    for (j = UAC_FIR_N; j; j--) {
+                        int32_t t = *--cf;
+                        a0 += t * *x0++;
+                        a1 += t * *x1++;
+                    }
+                f[c >> 1] = (uint32_t)(uint16_t)uac_s16(a0 >> UAC_FIR_Q) |
+                            (uint32_t)(uint16_t)uac_s16(a1 >> UAC_FIR_Q) << 16;
             }
             ph += UAC_FIR_M;
         } while (ph < UAC_FIR_L);
@@ -1222,15 +1225,34 @@ static uint32_t uac_packet(uint32_t *d)
     fill = ua_w - r;
     RING_PUBLISH();                                     /* the slots after the index */
     k = fill < n ? fill : n;
-    for (i = 0; i < k; i++)
-        memcpy(&d[i * UAC_FW], &ua_ring[((r + i) & (UA_N - 1u)) * UAC_FW], 4u * UAC_FW);
+    if (k) {                                            /* copy at most two contiguous spans (word-aligned) */
+        uint32_t fw = UAC_FW, idx = r & (UA_N - 1u), n1 = UA_N - idx, w, *dst = d;
+        const uint32_t *src;
+        if (n1 > k)
+            n1 = k;
+        src = &ua_ring[idx * fw];
+        for (w = n1 * fw; w; w--)
+            *dst++ = *src++;
+        if (k > n1) {
+            src = ua_ring;
+            for (w = (k - n1) * fw; w; w--)
+                *dst++ = *src++;
+        }
+    }
     if (k < n) {
         const uint32_t *last = k ? &d[(k - 1u) * UAC_FW] : uac.last;
+        uint32_t fw = UAC_FW, c;
         uac.underruns++;
-        for (; i < n; i++)
-            memcpy(&d[i * UAC_FW], last, 4u * UAC_FW);
+        for (i = k; i < n; i++)
+            for (c = 0; c < fw; c++)
+                d[i * fw + c] = last[c];
     }
-    memcpy(uac.last, &d[(n - 1u) * UAC_FW], 4u * UAC_FW);
+    {
+        uint32_t fw = UAC_FW, c;
+        const uint32_t *tail = &d[(n - 1u) * fw];
+        for (c = 0; c < fw; c++)
+            uac.last[c] = tail[c];
+    }
     RING_PUBLISH();
     ua_r = r + k;
     uac.pkts++;

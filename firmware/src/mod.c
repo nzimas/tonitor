@@ -47,6 +47,7 @@ static struct {
     int16_t rnd;
     int16_t off[MD_N];                           /* each destination's offset, its units */
 } mst[NLAYER];
+static uint8_t mst_dirty;                        /* bit l: mst[l].off has non-zero offsets */
 static uint32_t mod_rs = 0x9E3779B9u;
 static int32_t mod_rand(void)                    /* -Q15 .. Q15 */
 {
@@ -84,10 +85,18 @@ static void mod_block(uint32_t l)
 {
     const mod_t *m = &lay_mod[l];
     uint32_t k, i;
-    int32_t ro[2] = {mst[l].off[MD_RATE1], mst[l].off[MD_RATE2]};   /* (the LFOs' rates as the last block moved them) */
-    memset(mst[l].off, 0, sizeof mst[l].off);
-    if (!mod_on(l))
+    int32_t ro[2];
+    if (!mod_on(l)) {
+        if ((mst_dirty >> l) & 1u) {
+            memset(mst[l].off, 0, sizeof mst[l].off);
+            mst_dirty &= (uint8_t)~(1u << l);
+        }
         return;
+    }
+    ro[0] = mst[l].off[MD_RATE1];                /* (the LFOs' rates as the last block moved them) */
+    ro[1] = mst[l].off[MD_RATE2];
+    memset(mst[l].off, 0, sizeof mst[l].off);
+    mst_dirty |= (uint8_t)(1u << l);
     for (k = 0; k < 2u; k++) {
         const mlfo_t *f = &m->lfo[k];
         uint32_t p0 = mst[l].ph[k], inc = mod_inc((int32_t)f->rate + ro[k]), p1 = p0 + inc, t;
